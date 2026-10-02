@@ -1,0 +1,62 @@
+# Android testing agent: local coder model + Artemis (driving the device with a local vision model).
+#
+#   1. android/start_vlm.sh                      (local vision model server Artemis talks to)
+#   2. testharness -c android/android.toml -w path/to/tests run "Test the login flow of com.example.app"
+#
+# Strings may use ${VAR}, ${VAR:-default} and ${CONFIG_DIR} (this file's directory).
+
+[model]
+backend = "mlx"
+id = "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
+max_new_tokens = 3072
+temperature = 0.0
+
+[agent]
+max_steps = 40
+max_tool_result_chars = 5000
+max_context_tokens = 26000
+system_prompt_file = "android_tester.md"
+
+# Checked before every run: Artemis can't see the screen without the local vision server.
+[[preflight]]
+url = "${ARTEMIS_VLM_URL:-http://127.0.0.1:8090/v1}/models"
+hint = "Start the local vision server: harness/android/start_vlm.sh --daemon"
+
+[servers.artemis]
+command = "${ARTEMIS_HOME:-~/artemis}/.venv/bin/python"
+args = ["-m", "mcp_server"]
+cwd = "${ARTEMIS_HOME:-~/artemis}"
+# Only the tools the agent needs; fewer tools means better choices from a 7B model.
+tools = ["mobile_run_task", "mobile_manage_task", "mobile_get_device_state", "mobile_inspect_trace", "mobile_diagnose"]
+# Artemis tool docs are written for IDE agents (~4.5k tokens, with polling advice that wait_for_task
+# replaces); keep only their summary and argument docs.
+short_descriptions = true
+
+# Added to every Artemis task: a small local vision model tends to tap the corner of an
+# element's bounding box (which misses) unless told otherwise.
+max_calls = { mobile_diagnose = 1, mobile_run_task = 3 }
+
+[servers.artemis.append_args]
+"mobile_run_task.task_desc" = "Execution rules: tap UI elements by their [index] in the UI element list whenever the element is listed. If you must use coordinates, tap the CENTER of the element's bounds, never a corner. If a tap does not change the screen, do not repeat it: try the element's index, a different element, or another way (e.g. the search bar). If an app shows a sign-in, welcome or first-run screen, choose 'Use without an account', 'Skip', 'No thanks' or 'Not now' unless the task explicitly says to sign in; dismiss permission and notification prompts the same way. After typing into a search or input field, submit it with press_key ENTER. Never tap an autocomplete or suggestion row to submit: that searches a different query. Only report the task completed when its goal is visible on the current screen (for a search: the results page, not the suggestion list); report exactly what is shown, never a guess."
+
+[servers.artemis.env]
+PYTHONUNBUFFERED = "1"
+ARTEMIS_ARTEMIS_JSONC = "${CONFIG_DIR}/artemis.local.json"   # every Artemis model -> local VLM
+OPENAI_BASE_URL = "${ARTEMIS_VLM_URL:-http://127.0.0.1:8090/v1}"
+ARTEMIS_DESKTOP_NOTIFY = "false"
+ARTEMIS_EXTENSIONS = "${CONFIG_DIR}/artemis_extensions.py"   # network, lifecycle, service and Doze tools
+ANDROID_HOME = "${ANDROID_HOME:-~/Library/Android/sdk}"
+
+# Where generated test scripts are written and run. The droid.py helper they import is copied in
+# on first run, so the tests run with plain `pytest` and no model at all.
+[servers.workspace]
+command = "python"
+args = ["-m", "testharness.servers.workspace", "--root", "${WORKSPACE:-tests_out}"]
+
+# Cheap screen reads (compact element list from adb) and a blocking wait for Artemis tasks.
+# Also installs droid.py + conftest.py into the test workspace.
+[servers.android]
+command = "python"
+args = ["-m", "testharness.servers.android", "--artemis-home", "${ARTEMIS_HOME:-~/artemis}",
+        "--workspace", "${WORKSPACE:-tests_out}"]
+env = { TESTHARNESS_PLAN = "${TESTHARNESS_PLAN:-}" }   # set by `testharness plan`: where proposed cases go

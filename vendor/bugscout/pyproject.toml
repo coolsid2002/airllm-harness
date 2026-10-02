@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bugscout"
+version = "0.1.0"
+description = "Autonomous bug hunter for Android apps: APK in, confirmed bug report out."
+requires-python = ">=3.10"
+dependencies = ["Pillow>=10.1"]
+
+[project.optional-dependencies]
+llm = ["anthropic>=0.40"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+bugscout = "bugscout.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["bugscout*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

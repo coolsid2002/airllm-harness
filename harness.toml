@@ -1,0 +1,43 @@
+# Testing agent harness config. Strings may use ${VAR} or ${VAR:-default} from the environment,
+# so tokens never need to be written into this file.
+
+[model]
+backend = "mlx"                                        # "mlx" (fast, model in RAM) or "airllm" (layer streaming, slow)
+id = "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"    # any mlx-community chat model; Llama-arch HF repo for airllm
+max_new_tokens = 2048
+temperature = 0.0
+# hf_token = "${HF_TOKEN}"                             # only for gated models (airllm backend)
+
+[agent]
+max_steps = 30
+max_tool_result_chars = 6000     # longer tool outputs are cut in the middle before the model sees them
+max_context_tokens = 24000       # oldest tool results are dropped beyond this (Qwen2.5-Coder handles 32k)
+# system_prompt_file = "prompts/system.md"   # replace the built-in testing-agent prompt
+
+# Built-in local server: read/write files and run pytest inside one directory.
+# Point it at a project with `testharness -w path/to/project run ...` (sets $WORKSPACE).
+[servers.workspace]
+command = "python"                # "python" means the harness's own interpreter
+args = ["-m", "testharness.servers.workspace", "--root", "${WORKSPACE:-examples/demo_project}"]
+# enabled = false                 # turn off if your company server provides file + test tools
+
+# ── Your company MCP server ────────────────────────────────────────────────────────────────
+# Uncomment ONE of the forms below. Check it with `testharness tools` before running the agent.
+#
+# Remote server over streamable HTTP (most current servers):
+# [servers.company]
+# url = "https://mcp.yourcompany.com/mcp"
+# headers = { Authorization = "Bearer ${COMPANY_MCP_TOKEN}" }
+# tools = ["get_*", "search_*"]   # optional allowlist (globs); fewer tools = better choices by a 7B model
+#
+# Older remote server that uses SSE:
+# [servers.company]
+# url = "https://mcp.yourcompany.com/sse"
+# transport = "sse"
+# headers = { Authorization = "Bearer ${COMPANY_MCP_TOKEN}" }
+#
+# Local server started as a process (npx, uvx, a binary, a script …):
+# [servers.company]
+# command = "npx"
+# args = ["-y", "@yourcompany/mcp-server"]
+# env = { COMPANY_API_KEY = "${COMPANY_API_KEY}" }

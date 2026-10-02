@@ -1,0 +1,27 @@
+[project]
+name = "testharness"
+version = "0.1.0"
+description = "Testing agent harness: a local LLM writes and runs test scripts through MCP servers."
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.2,<3",
+    "mlx-lm>=0.32; sys_platform == 'darwin'",   # Apple silicon only; Linux CI runs without local models
+    "pyyaml>=6",
+]
+
+[project.optional-dependencies]
+# The AirLLM backend uses the editable checkout in ../air_llm (`uv pip install -e ../air_llm`).
+dev = ["pytest"]
+
+[project.scripts]
+testharness = "testharness.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["testharness*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

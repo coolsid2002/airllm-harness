@@ -1,0 +1,13 @@
+{
+  "apps": [
+    {
+      "apk": "bench/notes-with-bugs.apk",
+      "package": "org.example.notes",
+      "expected": [
+        {"name": "crash-on-empty-title", "rule": "crash", "match": "IllegalArgumentException"},
+        {"name": "settings-shows-null-version", "rule": "placeholder_text", "match": "null"},
+        {"name": "export-freezes-ui", "rule": "anr", "match": "ExportActivity"}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,233 @@
+"""MCP server that lets Claude Code delegate testing to the local agent (local LLM + Artemis).
+
+Claude sends one task and gets back a short report; screenshots, UI dumps and retries all stay
+inside the local loop, so they cost no Claude tokens. Jobs run as detached processes, so a long
+Android run survives Claude Code restarts. Register it with:
+
+    claude mcp add --scope user local-tester -- <venv>/bin/python -m testharness.servers.claude_bridge
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+HARNESS_DIR = Path(__file__).resolve().parents[2]
+MAX_WAIT = 540  # stay under typical MCP client tool-call timeouts; callers loop on status
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    # A finished child of this process stays a zombie until reaped; reap so it reads as dead.
+    try:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        return done == 0
+    except ChildProcessError:
+        return True  # not our child (job started by an earlier bridge process) and still running
+
+
+def _progress(job_dir: Path) -> dict:
+    """Step count and latest tool call from the job's transcript, without reading it all."""
+    transcript = job_dir / "transcript.jsonl"
+    step, last = 0, ""
+    if transcript.exists():
+        for line in transcript.read_text().splitlines()[-40:]:
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            step = max(step, ev.get("step") or 0)
+            if ev["event"] == "tool":
+                last = f"{ev['name']} ({'error' if ev.get('is_error') else 'ok'})"
+    return {"step": step, "last_tool": last}
+
+
+def build_server(config: Path, workspace: Path, jobs_dir: Path) -> MCPServer:
+    server = MCPServer("local-tester", instructions=(
+        "Delegates mobile app testing to a local agent (local LLM + Artemis on an Android device). "
+        "Start with android_test, then call android_test_status until status is 'done'. Results are "
+        "short by design; saved tests can be re-run with run_saved_tests at no model cost."))
+
+    def job_dir(job_id: str) -> Path:
+        d = jobs_dir / job_id
+        if not (d / "job.json").exists():
+            raise ToolError(f"unknown job_id '{job_id}'")
+        return d
+
+    def running_jobs() -> list[str]:
+        out = []
+        for meta in jobs_dir.glob("*/job.json"):
+            job = json.loads(meta.read_text())
+            if not (meta.parent / "result.json").exists() and _alive(job["pid"]):
+                out.append(job["job_id"])
+        return out
+
+    def start_job(cli_args: list[str], task: str, plan: str = "") -> str:
+        job_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
+        d = jobs_dir / job_id
+        d.mkdir(parents=True)
+        cmd = [sys.executable, "-m", "testharness.cli", "-c", str(config), "-w", str(workspace),
+               "--run-dir", str(d), *cli_args]
+        with (d / "stdout.log").open("w") as log:
+            proc = subprocess.Popen(cmd, cwd=HARNESS_DIR, stdout=log, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, start_new_session=True,
+                                    env={**os.environ, "NO_COLOR": "1"})
+        (d / "job.json").write_text(json.dumps({"job_id": job_id, "pid": proc.pid, "task": task, "plan": plan,
+                                                "workspace": str(workspace), "started": time.time()}))
+        return job_id
+
+    def load_plan(name: str):
+        from ..plans import Plan, plan_path
+        return Plan.load(plan_path(workspace, name))
+
+    def status(job_id: str, wait_seconds: int) -> dict:
+        d = job_dir(job_id)
+        job = json.loads((d / "job.json").read_text())
+        deadline = time.time() + max(0, min(wait_seconds, MAX_WAIT))
+        while not (d / "result.json").exists() and _alive(job["pid"]) and time.time() < deadline:
+            time.sleep(2)
+        if (d / "result.json").exists():
+            result = json.loads((d / "result.json").read_text())
+            out = {"job_id": job_id, "status": "done", "finished": result["finished"], "steps": result["steps"],
+                   "report": result["final_text"], "tests_dir": job["workspace"],
+                   "elapsed_seconds": round(time.time() - job["started"])}
+            if job.get("plan"):
+                try:
+                    out["plan"] = load_plan(job["plan"]).render()
+                    out["next"] = ("Show these cases to the user and ask which to approve. Do not approve on "
+                                   "their behalf.")
+                except Exception as e:  # noqa: BLE001
+                    out["plan_error"] = str(e)
+            return out
+        if not _alive(job["pid"]):
+            tail = (d / "stdout.log").read_text()[-1500:] if (d / "stdout.log").exists() else ""
+            return {"job_id": job_id, "status": "crashed", "log_tail": tail, "log": str(d / "stdout.log")}
+        return {"job_id": job_id, "status": "running", **_progress(d),
+                "elapsed_seconds": round(time.time() - job["started"])}
+
+    @server.tool()
+    def android_test(task: str, app_package: str = "", wait_seconds: int = 0, allow_parallel: bool = False) -> str:
+        """Start the local Android testing agent. It explores the app on the connected device via
+        Artemis, writes pytest scripts for what it verified, runs them and returns a short report.
+        `task`: what to test, in plain language (include test accounts or data it will need).
+        Returns a job_id; then call android_test_status(job_id, wait_seconds=300) until done."""
+        busy = running_jobs()
+        if busy and not allow_parallel:
+            raise ToolError(f"job {busy[0]} is still running on the device; check it with android_test_status "
+                            "or stop it with android_test_stop")
+        full_task = task + (f"\n\nApp package under test: {app_package}" if app_package else "")
+        return json.dumps(status(start_job(["run", full_task], full_task), wait_seconds))
+
+    @server.tool()
+    def android_plan(name: str, goal: str, app_package: str = "", wait_seconds: int = 0) -> str:
+        """Step 1 of plan -> approve -> build. Start the local agent in planning mode: it explores
+        the app on the device and proposes test cases (each verified once on the device) into the
+        test plan `name`. It writes no scripts. Poll with android_test_status; the finished status
+        contains the proposed cases, which the HUMAN must review before anything is approved.
+        `goal`: what to cover, e.g. "network loss, process death, force stop, foreground and
+        background services"."""
+        busy = running_jobs()
+        if busy:
+            raise ToolError(f"job {busy[0]} is still running on the device")
+        args = ["plan", name, goal] + (["--app", app_package] if app_package else [])
+        return json.dumps(status(start_job(args, goal, plan=name), wait_seconds))
+
+    @server.tool()
+    def review_plan(name: str) -> str:
+        """Show a test plan's cases with their steps and status (proposed / approved / rejected)."""
+        return load_plan(name).render()
+
+    @server.tool()
+    def approve_cases(name: str, case_ids: list[str], reject: bool = False) -> str:
+        """Step 2: record the HUMAN's decision on proposed cases. Call this ONLY with case ids the
+        user explicitly approved (or rejected) in the conversation, never on your own judgement.
+        case_ids=["all"] applies to every case."""
+        from ..plans import PlanError
+        plan = load_plan(name)
+        try:
+            changed = plan.set_status("rejected" if reject else "approved",
+                                      None if case_ids == ["all"] else case_ids)
+        except PlanError as e:
+            raise ToolError(str(e)) from e
+        plan.save()
+        return f"{'rejected' if reject else 'approved'}: {', '.join(changed)}\n\n" + plan.render(with_steps=False)
+
+    @server.tool()
+    def build_plan(name: str, run: bool = True) -> str:
+        """Step 3: compile the plan's APPROVED cases into tests/test_<plan>.py (deterministic, no
+        model) and run them on the device. Returns the pytest summary."""
+        from ..plans import PlanError, build
+        try:
+            test_file, code, output = build(load_plan(name), workspace, run=run)
+        except PlanError as e:
+            raise ToolError(str(e)) from e
+        lines = output.strip().splitlines()
+        keep = [ln for ln in lines if " PASSED" in ln or " FAILED" in ln or " ERROR" in ln
+                or ln.startswith(("FAILED", "ERROR", "E ", "(ran in")) or " passed" in ln or " failed" in ln]
+        return json.dumps({"test_file": str(test_file), "exit_code": code, "summary": "\n".join(keep[-40:])})
+
+    @server.tool()
+    def android_test_status(job_id: str, wait_seconds: int = 300) -> str:
+        """Status of a job from android_test. Waits up to `wait_seconds` (max 540) for it to finish,
+        so one call usually covers several minutes. 'done' includes the agent's report."""
+        return json.dumps(status(job_id, wait_seconds))
+
+    @server.tool()
+    def android_test_stop(job_id: str) -> str:
+        """Stop a running job (the local agent; Artemis releases the device when its task ends)."""
+        d = job_dir(job_id)
+        job = json.loads((d / "job.json").read_text())
+        if _alive(job["pid"]):
+            os.killpg(job["pid"], signal.SIGTERM)
+        return json.dumps({"job_id": job_id, "status": "stopped"})
+
+    @server.tool()
+    def run_saved_tests(target: str = "", keyword: str = "", timeout_seconds: int = 900) -> str:
+        """Re-run tests the agent saved earlier, with plain pytest: no model, no Artemis.
+        `target`: file or test id inside the tests workspace (default: all). Returns a compact summary."""
+        cmd = [sys.executable, "-m", "pytest", "-q", "-rfE", "--color=no", "-p", "no:cacheprovider", "--tb=line"]
+        if target:
+            cmd.append(target)
+        if keyword:
+            cmd += ["-k", keyword]
+        try:
+            proc = subprocess.run(cmd, cwd=workspace, capture_output=True, text=True, timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            raise ToolError(f"tests did not finish within {timeout_seconds}s")
+        lines = (proc.stdout + proc.stderr).strip().splitlines()
+        keep = [ln for ln in lines if ln.startswith(("FAILED", "ERROR", "E ")) or " passed" in ln or " failed" in ln]
+        return json.dumps({"exit_code": proc.returncode, "summary": "\n".join(keep[-30:]) or "\n".join(lines[-15:]),
+                           "tests_dir": str(workspace)})
+
+    return server
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--config", default=str(HARNESS_DIR / "android" / "android.toml"))
+    ap.add_argument("--workspace", default=os.environ.get("WORKSPACE", str(HARNESS_DIR / "android" / "tests_out")),
+                    help="where generated tests are written and re-run")
+    ap.add_argument("--jobs-dir", default=str(HARNESS_DIR / "runs" / "jobs"))
+    args = ap.parse_args()
+    workspace = Path(args.workspace).expanduser().resolve()
+    workspace.mkdir(parents=True, exist_ok=True)
+    jobs_dir = Path(args.jobs_dir).resolve()
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    build_server(Path(args.config).resolve(), workspace, jobs_dir).run("stdio")
+
+
+if __name__ == "__main__":
+    main()
