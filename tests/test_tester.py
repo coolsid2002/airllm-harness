@@ -482,3 +482,61 @@ def test_bridge_offers_manual_test(tmp_path):
     assert "android_manual_test" in tools
     assert set(tools["android_manual_test"].input_schema["properties"]) == {"app_package", "minutes", "plan",
                                                                           "wait_seconds"}
+
+
+# ── what Claude reads: keep it small ────────────────────────────────────────────────────
+def _bridge_with_big_plan(tmp_path, cases=74):
+    import asyncio
+    import os
+    pytest.importorskip("mcp")
+    from testharness.plans import plan_path
+    from testharness.servers.claude_bridge import build_server
+    plan = Plan.open_or_create(plan_path(tmp_path, "big"), name="big", app=PKG)
+    steps = [f"device.tap(id='btn_{j}', fallback=(540, 1200))" for j in range(10)] + \
+        ["device.wait_for(text='Some screen title', timeout=15)"]
+    for i in range(cases):
+        plan.add_case(f"Case {i} on Some screen keeps its state", steps, "The same screen is shown",
+                      ["bug" if i % 10 == 0 else "tester", "persistence"])
+    plan.save()
+    job = tmp_path / "jobs" / "j1"
+    job.mkdir(parents=True)
+    (job / "job.json").write_text(json.dumps({"job_id": "j1", "pid": os.getpid(), "task": "t", "plan": "big",
+                                              "workspace": str(tmp_path), "started": 0}))
+    (job / "result.json").write_text(json.dumps({"finished": True, "steps": 3, "final_text": "RESULT: PASS"}))
+    server = build_server(tmp_path / "harness.toml", tmp_path, tmp_path / "jobs")
+    call = lambda name, args: "".join(c.text for c in asyncio.run(server.call_tool(name, args)).content)
+    return call
+
+
+def test_finished_job_returns_a_digest_not_every_step(tmp_path):
+    call = _bridge_with_big_plan(tmp_path)
+    out = call("android_test_status", {"job_id": "j1", "wait_seconds": 0})
+    assert len(out) < 2500, len(out)                         # was ~59k characters (~15k tokens) with steps
+    digest = json.loads(out)["plan"]
+    assert digest["proposed_by_tag"] == {"bug": 8, "tester": 66} and digest["proposed"][0].startswith("TC1 ")
+    assert digest["proposed"][-1] == "... 62 more" and "device.tap" not in out
+    one = call("review_plan", {"name": "big", "case_ids": ["TC2"]})
+    assert "TC2 " in one and "TC3 " not in one and "device.tap(id='btn_0'" in one
+    assert "device.tap" not in call("review_plan", {"name": "big"})
+    approved = call("approve_cases", {"name": "big", "case_ids": ["TC1"]})
+    assert approved.startswith("approved: TC1") and len(approved) < 200
+
+
+def test_pytest_summary_keeps_failures_and_totals_only():
+    from testharness.servers.claude_bridge import _pytest_summary
+    out = "\n".join([f"tests/test_x.py::test_{i} PASSED" for i in range(100)] +
+                    [f"FAILED tests/test_x.py::test_{i} - AssertionError" for i in range(30)] + ["30 failed, 70 passed in 9s"])
+    s = _pytest_summary(out)
+    assert "PASSED" not in s and s.splitlines()[-1] == "30 failed, 70 passed in 9s" and len(s.splitlines()) == 20
+
+
+def test_cli_final_text_is_capped(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from testharness.cli import main
+    bugs = [{"severity": "low", "title": "Small"}] * 20 + [{"severity": "high", "title": "Crash"}]
+    monkeypatch.setattr(loop, "test_app", lambda opts, say=print: {
+        "confirmed_bugs": bugs, "steps": 1, "tester": {"suspects": [f"s{i}" for i in range(9)]}})
+    monkeypatch.setitem(sys.modules, "testharness.monitor", NS(Recorder=lambda path: nullcontext()))
+    main(["-c", str(tmp_path / "h.toml"), "--run-dir", str(tmp_path / "r"), "test-app", PKG])
+    text = json.loads((tmp_path / "r" / "result.json").read_text())["final_text"]
+    assert "FINDINGS: [high] Crash;" in text and "13 more in the report" in text and "4 more" in text

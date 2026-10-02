@@ -155,11 +155,17 @@ def _test_app(args) -> int:
         raise
     tester = summary.get("tester", {})
     res = tester.get("results", {})
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    bugs = sorted(summary["confirmed_bugs"], key=lambda b: order.get(b["severity"], 4))
+    shown = [f"[{b['severity']}] {b['title'][:100]}" for b in bugs[:8]] + \
+        ([f"{len(bugs) - 8} more in the report"] if len(bugs) > 8 else [])   # read by Claude: keep it short
+    suspects = tester.get("suspects", [])
+    suspects = [s[:80] for s in suspects[:5]] + ([f"{len(suspects) - 5} more"] if len(suspects) > 5 else [])
     text = (f"RESULT: {'FAIL' if summary['confirmed_bugs'] else 'PASS'}\n"
             f"SESSIONS: {tester.get('sessions', 0)} ({res.get('pass', 0)} passed, {res.get('fail', 0)} confirmed "
             f"failures, {res.get('suspect', 0)} suspect, {res.get('blocked', 0)} blocked)\n"
-            "FINDINGS: " + ("; ".join(f"[{b['severity']}] {b['title']}" for b in summary["confirmed_bugs"]) or "none")
-            + f"\nSUSPECT (needs a person): {'; '.join(tester.get('suspects', [])) or 'none'}"
+            "FINDINGS: " + ("; ".join(shown) or "none")
+            + f"\nSUSPECT (needs a person): {'; '.join(suspects) or 'none'}"
             + f"\nREPORT: {tester.get('report', summary.get('report'))}"
             + (f"\nPLAN: {summary['plan']} ({len(summary['proposed_cases'])} proposed case(s), not approved)"
                if summary.get("plan") else ""))

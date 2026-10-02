@@ -69,6 +69,22 @@ FINDINGS: none
 
 Re-running generated tests later uses `run_saved_tests` and no model at all.
 
+To test a whole app like a manual tester would, ask for *"a manual test of com.example.app"*: the
+bridge's `android_manual_test` runs `testharness test-app` (map the app, test sessions, replay of
+every failure, environment and performance passes) and returns only a short summary.
+
+**Keeping Claude's tokens low.** Claude pays for every tool result it reads, and for every result
+still in its context on later turns. The bridge therefore:
+
+- waits up to 9 minutes in each start or status call, so a long run needs only a few polls;
+- returns a digest of a finished plan (counts, bug repros first, up to 12 titles), not every step:
+  on a 74-case run that is ~2 KB instead of ~59 KB. `review_plan(name, case_ids)` shows the steps of
+  the cases you want to inspect, and `testharness cases <plan>` shows everything in the terminal;
+- returns only failures and the totals line from pytest, caps the findings list in reports, and
+  returns the last 12 log lines when a job crashes.
+
+Run the subagent on Haiku and tell it to relay these summaries rather than open the report files.
+
 **From the terminal:**
 
 ```bash

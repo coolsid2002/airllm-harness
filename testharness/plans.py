@@ -136,11 +136,13 @@ class Plan:
         return changed
 
     # ── output ────────────────────────────────────────────────────────────────────────
-    def render(self, with_steps: bool = True) -> str:
+    def render(self, with_steps: bool = True, ids: list[str] | None = None) -> str:
         lines = [f"Plan {self.name}" + (f"  ·  app {self.app}" if self.app else ""),
                  f"Goal: {self.goal}" if self.goal else "", f"File: {self.path}", ""]
         mark = {"proposed": "[ ]", "approved": "[x]", "rejected": "[-]"}
         for c in self.cases:
+            if ids is not None and c.id not in ids:
+                continue
             tags = f"  ({', '.join(c.tags)})" if c.tags else ""
             lines.append(f"{mark[c.status]} {c.id}  {c.title}{tags}   status: {c.status}")
             if c.expected:
@@ -148,10 +150,28 @@ class Plan:
             if with_steps:
                 lines += [f"      {i}. {s}" for i, s in enumerate(c.steps, 1)]
             lines.append("")
-        counts = {s: sum(c.status == s for c in self.cases) for s in STATUSES}
-        lines.append(f"{len(self.cases)} cases: {counts['approved']} approved, {counts['proposed']} awaiting review, "
-                     f"{counts['rejected']} rejected")
+        lines.append(self.counts_line())
         return "\n".join(line for line in lines if line is not None)
+
+    def counts_line(self) -> str:
+        counts = {s: sum(c.status == s for c in self.cases) for s in STATUSES}
+        return (f"{len(self.cases)} cases: {counts['approved']} approved, {counts['proposed']} awaiting review, "
+                f"{counts['rejected']} rejected")
+
+    def digest(self, max_titles: int = 12) -> dict:
+        """A few hundred tokens instead of the whole plan: what a caller (Claude) needs to tell the
+        user what is waiting for review. Bug repros are listed first; steps stay in the plan file."""
+        proposed = [c for c in self.cases if c.status == "proposed"]
+        by_tag: dict[str, int] = {}
+        for c in proposed:
+            tag = c.tags[0] if c.tags else "other"
+            by_tag[tag] = by_tag.get(tag, 0) + 1
+        ordered = sorted(proposed, key=lambda c: (not c.tags or c.tags[0] != "bug"))
+        titles = [f"{c.id} {c.title}" for c in ordered[:max_titles]]
+        if len(ordered) > max_titles:
+            titles.append(f"... {len(ordered) - max_titles} more")
+        return {"file": str(self.path), "counts": self.counts_line(), "proposed_by_tag": by_tag,
+                "proposed": titles}
 
     def compile(self) -> str:
         approved = [c for c in self.cases if c.status == "approved"]
