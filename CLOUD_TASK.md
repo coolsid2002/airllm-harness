@@ -4,10 +4,26 @@ Create a branch `virtual-tester`; when done, push it and open a PR into main. En
 with "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" and the PR body with
 "🤖 Generated with [Claude Code](https://claude.com/claude-code)".
 
-## Setup (Linux, no Android device, no local models)
-Python 3.11+ venv, then `pip install -e vendor/bugscout -e ".[dev]"` (add psutil if an import needs it;
-mlx-lm is macOS-only and skipped automatically). Run `python -m pytest -q`; 30 tests should pass first.
-There is no emulator: NEVER run anything against a device or adb. All new tests use fakes.
+## Setup
+Run `bash cloud/bootstrap.sh` (venv + `pip install -e vendor/bugscout -e ".[dev]"`), then
+`.venv/bin/python -m pytest -q`; 30 tests should pass first. There are no local models on Linux
+(mlx is macOS-only), so the model may be None everywhere: every feature must degrade to its
+deterministic part. All new unit tests use fakes, never a device.
+
+## Device stage (after the unit tests pass)
+The environment setup script installs the Android SDK. Run `bash cloud/bootstrap.sh --device`
+(creates and boots an emulator; without /dev/kvm it can take 10-25 min, so run it in the
+background while you write code). If it prints "device ready":
+1. `export ANDROID_SERIAL=emulator-5554`; build and install the demo app:
+   `bash android/demo_app/build.sh --install`.
+2. Smoke-test the existing pipeline: `.venv/bin/testharness -c android/android.toml explore
+   com.testharness.demo --steps 40 --scenarios process_death,rotation,offline,dark_mode --no-perf`.
+3. Run the new loop: `.venv/bin/testharness -c android/android.toml test-app com.testharness.demo
+   --minutes 15 --no-feature-charters --plan demo_tester`, then fix what breaks.
+4. Report what the run found (summary.json, tester_report.md, manual_checklist.md) in the PR.
+The emulator is slow without KVM: keep step counts small and expect timing-related flakiness.
+If boot fails or times out, skip this stage and say so in the PR; do not fake device results.
+The Artemis accessibility helper is not installed here, so screen reads use uiautomator (slower).
 
 ## Goal
 Finish the "virtual manual tester": an agentic loop where a local model plus deterministic tools work
@@ -81,5 +97,5 @@ like a manual QA tester on any Android app. Already in the repo:
 
 Constraints: match existing code style (concise docstrings explaining why, no new dependencies).
 Never approve plan cases (only a human does). Keep model calls small (the local 7B model is slow).
-Finish with: files changed, the pytest summary line, the PR URL, and anything not finished or
-verified. Nothing is run on a device.
+Finish with: files changed, the pytest summary line, the PR URL, whether the device stage ran
+(and its results), and anything not finished or verified.
