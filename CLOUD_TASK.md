@@ -7,13 +7,14 @@ with "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" and the PR body w
 "🤖 Generated with [Claude Code](https://claude.com/claude-code)".
 
 ## Setup
-Run `bash cloud/bootstrap.sh` (venv + `pip install -e vendor/bugscout -e ".[dev]"`), then
+Run `bash cloud/bootstrap.sh` (venv + `pip install -e vendor/bugscout -e ".[dev]"`; `--all` also sets up
+vendor/artemis, vendor/airllm and the emulator), then
 `.venv/bin/python -m pytest -q`; 30 tests should pass first. There are no local models on Linux
 (mlx is macOS-only), so the model may be None everywhere: every feature must degrade to its
 deterministic part. All new unit tests use fakes, never a device.
 
 ## Device stage (after the unit tests pass)
-The environment setup script installs the Android SDK. Run `bash cloud/bootstrap.sh --device`
+The environment setup script installs the Android SDK. Run `bash cloud/bootstrap.sh --all`
 (creates and boots an emulator; without /dev/kvm it can take 10-25 min, so run it in the
 background while you write code). If it prints "device ready":
 1. `export ANDROID_SERIAL=emulator-5554`; build and install the demo app:
