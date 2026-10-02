@@ -29,8 +29,11 @@ Everything must keep working with no model: model-driven parts fall back to dete
   large font, permissions denied), `oracles.py` (layout + spec forbidden text, patched into bugscout's
   explorer and judge), `perf.py`, `coverage.py` (+ manual_checklist.md), `spec.py` (app spec YAML),
   `plan_export.py` (map/bugs -> proposed cases), `policy.py` (hybrid action picker), `llm.py`.
-- `testharness/tester/`: the virtual manual tester (in progress; see CLOUD_TASK.md).
-- `testharness/cli.py`: `testharness` command (run, plan, cases, approve, build, ci, explore, monitor, dashboard).
+- `testharness/tester/`: the virtual manual tester. `charters.py` (what to test, from the map and the
+  model), `session.py` (runs a charter as recorded ops, checks results by code, replays failures to
+  confirm them, turns sessions into regression/repro cases), `loop.py` (`test_app`: the whole run and
+  tester_report.md), `notebook.py` (memory across runs).
+- `testharness/cli.py`: `testharness` command (run, plan, cases, approve, build, ci, explore, test-app, monitor, dashboard).
 - `android/`: config (`android.toml`), prompts, Artemis extensions, vision server, demo app
   (`demo_app/build.sh --install`, package `com.testharness.demo`).
 - `.claude/agents/android-tester.md` + `.mcp.json`: the Claude Code subagent and its `local-tester` server.
@@ -41,6 +44,7 @@ Everything must keep working with no model: model-driven parts fall back to dete
 ```bash
 .venv/bin/python -m pytest -q                       # unit tests (fakes only, no device)
 .venv/bin/testharness -c android/android.toml explore com.testharness.demo --steps 40 --scenarios process_death,rotation
+.venv/bin/testharness -c android/android.toml -w android/tests_out test-app com.testharness.demo --minutes 15 --plan demo_tester
 .venv/bin/testharness -w android/tests_out cases <plan>     # review proposed cases
 .venv/bin/testharness -w android/tests_out build <plan>     # compile approved cases and run them
 ```

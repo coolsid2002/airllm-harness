@@ -58,7 +58,7 @@ def tester_report(package: str, results: list[SessionResult], changes: dict) -> 
              f"{counts['suspect']} suspect (a person should look), {counts['blocked']} blocked.", "",
              "| Charter | Technique | Result | Notes |", "|---|---|---|---|"]
     for r in results:
-        note = (f"{r.finding.id}: " if r.finding else "") + r.notes
+        note = (f"{r.finding.id}: " if r.finding else "") + " ".join(r.notes.split())[:160]
         lines.append(f"| {r.charter.title} | {r.charter.technique} | {r.status} | {note.replace('|', '/')} |")
     for heading, key in (("New bugs", "new_bugs"), ("Still open", "still_open"),
                          ("Not reproduced any more", "not_reproduced"), ("New screens", "new_screens")):
@@ -76,8 +76,10 @@ def test_app(opts: TesterOptions, say=print) -> dict:
         graph = ctx.result.graph
         charters = ch.deterministic(graph, ctx.cfg, opts.credentials or {})
         if opts.feature_charters and ctx.llm is not None:
-            say("asking the local model for feature tests")
-            charters += ch.from_model(graph, ctx.llm)
+            features = ch.from_model(graph, ctx.llm)
+            say(f"local model proposed {len(features)} feature test(s)" if features else
+                "no feature tests from the local model (not available here?): deterministic techniques only")
+            charters += features
         charters = ch.prioritise(charters, graph, notebook)
         say(f"test sessions: {len(charters)} charter(s), up to {opts.max_charters} in {opts.minutes:g} min")
         runner = SessionRunner(ctx, {f.signature for f in ctx.findings})

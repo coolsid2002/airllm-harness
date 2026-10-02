@@ -158,20 +158,17 @@ class Plan:
         return (f"{len(self.cases)} cases: {counts['approved']} approved, {counts['proposed']} awaiting review, "
                 f"{counts['rejected']} rejected")
 
-    def digest(self, max_titles: int = 12) -> dict:
-        """A few hundred tokens instead of the whole plan: what a caller (Claude) needs to tell the
-        user what is waiting for review. Bug repros are listed first; steps stay in the plan file."""
-        proposed = [c for c in self.cases if c.status == "proposed"]
-        by_tag: dict[str, int] = {}
-        for c in proposed:
-            tag = c.tags[0] if c.tags else "other"
-            by_tag[tag] = by_tag.get(tag, 0) + 1
-        ordered = sorted(proposed, key=lambda c: (not c.tags or c.tags[0] != "bug"))
-        titles = [f"{c.id} {c.title}" for c in ordered[:max_titles]]
-        if len(ordered) > max_titles:
-            titles.append(f"... {len(ordered) - max_titles} more")
-        return {"file": str(self.path), "counts": self.counts_line(), "proposed_by_tag": by_tag,
-                "proposed": titles}
+    def render_compact(self, title_chars: int = 60) -> str:
+        """One line per case, no steps: what Claude relays so the human can pick cases to approve.
+        A full render of a 36-case plan is ~24k characters; this is a tenth of that."""
+        tags: dict[str, int] = {}
+        for c in self.cases:
+            key = c.tags[0] if c.tags else "other"
+            tags[key] = tags.get(key, 0) + 1
+        lines = [f"Plan {self.name}" + (f" · app {self.app}" if self.app else "") + f" · {self.path}",
+                 self.counts_line() + " · by tag: " + ", ".join(f"{k} {n}" for k, n in tags.items())]
+        lines += [f"{c.id} | {c.status} | {c.title[:title_chars]} | {','.join(c.tags)}" for c in self.cases]
+        return "\n".join(lines)
 
     def compile(self) -> str:
         approved = [c for c in self.cases if c.status == "approved"]

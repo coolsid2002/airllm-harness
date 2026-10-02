@@ -129,6 +129,30 @@ async def cmd_run(cfg, errlog, task: str, run_dir: Path) -> int:
     return 0 if result.finished else 1
 
 
+def manual_test_report(summary: dict) -> str:
+    """What Claude reads when a manual test finishes: counts, one line per bug, file paths. Never file
+    contents: the details stay on disk for the person (see CLAUDE.md, "Keep Claude's cost low")."""
+    tester = summary.get("tester", {})
+    res = tester.get("results", {})
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    bugs = sorted(summary.get("confirmed_bugs", []), key=lambda b: order.get(b["severity"], 4))
+    shown = [f"- [{b['severity']}] {b['title'][:100]}" for b in bugs[:8]] + \
+        ([f"- {len(bugs) - 8} more in report.html"] if len(bugs) > 8 else [])
+    coverage = (summary.get("coverage") or {}).get("activity_coverage_pct")
+    lines = [f"RESULT: {'FAIL' if bugs else 'PASS'}",
+             f"SESSIONS: {tester.get('sessions', 0)} ({res.get('pass', 0)} passed, {res.get('fail', 0)} confirmed "
+             f"failures, {res.get('suspect', 0)} suspect, {res.get('blocked', 0)} blocked)",
+             f"CONFIRMED BUGS: {len(bugs)}", *shown,
+             f"SUSPECT (a person should look): {len(tester.get('suspects', []))}",
+             f"COVERAGE: {coverage}% of activities" if coverage is not None else "COVERAGE: unknown"]
+    if summary.get("plan"):
+        lines.append(f"PROPOSED CASES: {len(summary.get('proposed_cases', []))} (awaiting the user's approval)")
+    files = {"report": summary.get("report"), "tester_report": tester.get("report"),
+             "manual_checklist": summary.get("manual_checklist"), "plan": summary.get("plan")}
+    lines.append("FILES: " + "; ".join(f"{k} {v}" for k, v in files.items() if v))
+    return "\n".join(lines)
+
+
 def _test_app(args) -> int:
     from .explore.spec import load_spec
     from .monitor import Recorder
@@ -153,22 +177,7 @@ def _test_app(args) -> int:
             (out / "result.json").write_text(json.dumps({"finished": False, "steps": 0,
                                                          "final_text": f"RESULT: BLOCKED\nNOTES: {e}"}))
         raise
-    tester = summary.get("tester", {})
-    res = tester.get("results", {})
-    order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
-    bugs = sorted(summary["confirmed_bugs"], key=lambda b: order.get(b["severity"], 4))
-    shown = [f"[{b['severity']}] {b['title'][:100]}" for b in bugs[:8]] + \
-        ([f"{len(bugs) - 8} more in the report"] if len(bugs) > 8 else [])   # read by Claude: keep it short
-    suspects = tester.get("suspects", [])
-    suspects = [s[:80] for s in suspects[:5]] + ([f"{len(suspects) - 5} more"] if len(suspects) > 5 else [])
-    text = (f"RESULT: {'FAIL' if summary['confirmed_bugs'] else 'PASS'}\n"
-            f"SESSIONS: {tester.get('sessions', 0)} ({res.get('pass', 0)} passed, {res.get('fail', 0)} confirmed "
-            f"failures, {res.get('suspect', 0)} suspect, {res.get('blocked', 0)} blocked)\n"
-            "FINDINGS: " + ("; ".join(shown) or "none")
-            + f"\nSUSPECT (needs a person): {'; '.join(suspects) or 'none'}"
-            + f"\nREPORT: {tester.get('report', summary.get('report'))}"
-            + (f"\nPLAN: {summary['plan']} ({len(summary['proposed_cases'])} proposed case(s), not approved)"
-               if summary.get("plan") else ""))
+    text = manual_test_report(summary)
     if args.run_dir:
         (out / "result.json").write_text(json.dumps({"finished": True, "steps": summary.get("steps", 0),
                                                      "final_text": text}))
@@ -266,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
         from .explore.run import ExploreOptions, explore
         from .monitor import Recorder
         cfg_dir = Path(args.config).resolve().parent
-        workspace = Path(os.environ.get("WORKSPACE") or cfg_dir / "tests_out").resolve()
+        workspace = Path(args.workspace or os.environ.get("WORKSPACE") or cfg_dir / "tests_out").resolve()
         out = Path(args.run_dir).resolve() if args.run_dir else \
             cfg_dir.parent / "runs" / f"explore-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
         scenarios = () if args.scenarios == "none" else tuple(p.strip() for p in args.scenarios.split(",") if p.strip())

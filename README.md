@@ -77,13 +77,16 @@ every failure, environment and performance passes) and returns only a short summ
 still in its context on later turns. The bridge therefore:
 
 - waits up to 9 minutes in each start or status call, so a long run needs only a few polls;
-- returns a digest of a finished plan (counts, bug repros first, up to 12 titles), not every step:
-  on a 74-case run that is ~2 KB instead of ~59 KB. `review_plan(name, case_ids)` shows the steps of
-  the cases you want to inspect, and `testharness cases <plan>` shows everything in the terminal;
-- returns only failures and the totals line from pytest, caps the findings list in reports, and
-  returns the last 12 log lines when a job crashes.
+- returns a finished plan as one line per case (`id | status | title | tags`), no steps: a 36-case
+  plan is under 3,000 characters instead of ~24,000. `review_plan(name, case_id)` shows one case's
+  steps, and `testharness cases <plan>` shows everything in the terminal;
+- returns a manual test as a short report: bug count and one line per bug, suspect count, sessions,
+  coverage, proposed case count and file paths, never file contents;
+- returns only failures and the totals line from pytest, the last 12 log lines when a job crashes,
+  and caps every result at 4,000 characters (naming the file that has the rest).
 
-Run the subagent on Haiku and tell it to relay these summaries rather than open the report files.
+The `android-tester` subagent (`.claude/agents/android-tester.md`) runs on Haiku with only these tools,
+so it cannot read report files into Claude's context. Copy it to `~/.claude/agents/` on the Mac.
 
 **From the terminal:**
 

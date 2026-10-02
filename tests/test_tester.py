@@ -291,6 +291,21 @@ def test_replay_confirms_a_real_bug_and_its_repro_case():
     assert plan.cases[0].status == "proposed"                  # never approved by the tester
 
 
+def test_repro_cases_fail_until_the_bug_is_fixed():
+    runner, r = run("input_partitions", ["unescaped"], "special")
+    runner.confirm(r)
+    steps = runner.case(r)[1]
+    special = ch.value_for(NAME, "special", "", {})
+    assert r.confirmed and steps[-1] == f"assert not device.exists(text={special[:40]!r}, contains=True)"
+    compile("\n".join(steps), "repro.py", "exec")
+    runner, r = run("input_partitions", ["no_feedback"], "valid")   # nothing an assert could see
+    runner.confirm(r)
+    assert r.confirmed and runner.case(r) is None and "check by hand" in r.notes
+    runner, r = run("input_partitions", ["crash_special"], "special")
+    runner.confirm(r)
+    assert runner.case(r)[1][-1] == f"assert device.current_package() == {PKG!r}"
+
+
 def test_flaky_failure_is_not_confirmed():
     runner, r = run("persistence", ["flaky_lose_on_restart"])
     assert r.status == "fail"
@@ -470,7 +485,7 @@ def test_cli_test_app_args_and_result_json(tmp_path, monkeypatch):
     assert o.policy == "hybrid" and o.workspace == (tmp_path / "ws").resolve() and o.out_dir == run_dir.resolve()
     result = json.loads((run_dir / "result.json").read_text())
     assert result["finished"] and result["steps"] == 7 and "RESULT: FAIL" in result["final_text"]
-    assert "Data lost" in result["final_text"] and "not approved" in result["final_text"]
+    assert "Data lost" in result["final_text"] and "PROPOSED CASES: 1 (awaiting the user's approval)" in result["final_text"]
 
 
 def test_bridge_offers_manual_test(tmp_path):
@@ -484,42 +499,83 @@ def test_bridge_offers_manual_test(tmp_path):
                                                                           "wait_seconds"}
 
 
-# ── what Claude reads: keep it small ────────────────────────────────────────────────────
-def _bridge_with_big_plan(tmp_path, cases=74):
+# ── what Claude reads: keep it small (CLOUD_TASK.md, step 5) ────────────────────────────
+def _bridge(tmp_path, cases=36, kind="plan", final_text="RESULT: PASS"):
     import asyncio
     import os
     pytest.importorskip("mcp")
     from testharness.plans import plan_path
     from testharness.servers.claude_bridge import build_server
-    plan = Plan.open_or_create(plan_path(tmp_path, "big"), name="big", app=PKG)
+    plan = Plan.open_or_create(plan_path(tmp_path, "big"), name="big", app=PKG)   # tests_out is gitignored
     steps = [f"device.tap(id='btn_{j}', fallback=(540, 1200))" for j in range(10)] + \
         ["device.wait_for(text='Some screen title', timeout=15)"]
     for i in range(cases):
-        plan.add_case(f"Case {i} on Some screen keeps its state", steps, "The same screen is shown",
+        plan.add_case(f"Screen {i} keeps its state after a restart", steps, "The same screen is shown",
                       ["bug" if i % 10 == 0 else "tester", "persistence"])
     plan.save()
     job = tmp_path / "jobs" / "j1"
     job.mkdir(parents=True)
     (job / "job.json").write_text(json.dumps({"job_id": "j1", "pid": os.getpid(), "task": "t", "plan": "big",
-                                              "workspace": str(tmp_path), "started": 0}))
-    (job / "result.json").write_text(json.dumps({"finished": True, "steps": 3, "final_text": "RESULT: PASS"}))
+                                              "kind": kind, "workspace": str(tmp_path), "started": 0}))
+    (job / "result.json").write_text(json.dumps({"finished": True, "steps": 3, "final_text": final_text}))
     server = build_server(tmp_path / "harness.toml", tmp_path, tmp_path / "jobs")
-    call = lambda name, args: "".join(c.text for c in asyncio.run(server.call_tool(name, args)).content)
-    return call
+
+    def call(name, args):
+        result = asyncio.run(server.call_tool(name, args))
+        return "".join(c.text for c in result.content)
+    return call, plan
 
 
-def test_finished_job_returns_a_digest_not_every_step(tmp_path):
-    call = _bridge_with_big_plan(tmp_path)
-    out = call("android_test_status", {"job_id": "j1", "wait_seconds": 0})
-    assert len(out) < 2500, len(out)                         # was ~59k characters (~15k tokens) with steps
-    digest = json.loads(out)["plan"]
-    assert digest["proposed_by_tag"] == {"bug": 8, "tester": 66} and digest["proposed"][0].startswith("TC1 ")
-    assert digest["proposed"][-1] == "... 62 more" and "device.tap" not in out
-    one = call("review_plan", {"name": "big", "case_ids": ["TC2"]})
-    assert "TC2 " in one and "TC3 " not in one and "device.tap(id='btn_0'" in one
-    assert "device.tap" not in call("review_plan", {"name": "big"})
+def test_finished_plan_job_returns_the_compact_plan(tmp_path):
+    call, plan = _bridge(tmp_path)
+    assert len(plan.render()) > 15000                         # what Claude used to get
+    compact = plan.render_compact()
+    assert len(compact) - len(str(plan.path)) < 3000, len(compact)   # the path depends on where the plan lives
+    assert "TC1 | proposed | Screen 0 keeps its state after a restart | bug,persistence" in compact and "by tag: bug 4, tester 32" in compact
+    out = json.loads(call("android_test_status", {"job_id": "j1", "wait_seconds": 0}))
+    assert out["plan"] == compact and "device.tap" not in json.dumps(out)
+
+
+def test_review_plan_with_and_without_case_id(tmp_path):
+    call, _ = _bridge(tmp_path)
+    listing = call("review_plan", {"name": "big"})
+    assert "TC36 |" in listing and "device.tap" not in listing
+    one = call("review_plan", {"name": "big", "case_id": "TC2"})
+    assert "TC2 " in one and "TC3 " not in one and "device.tap(id='btn_0'" in one and "expected:" in one
+    from mcp.server.mcpserver.exceptions import ToolError
+    with pytest.raises(ToolError, match="no case 'TC99'"):
+        call("review_plan", {"name": "big", "case_id": "TC99"})
     approved = call("approve_cases", {"name": "big", "case_ids": ["TC1"]})
     assert approved.startswith("approved: TC1") and len(approved) < 200
+
+
+def test_every_result_is_capped(tmp_path):
+    from testharness.servers.claude_bridge import MAX_RESULT, _cap, _fit
+    call, plan = _bridge(tmp_path, cases=200, final_text="x" * 9000)
+    out = call("android_test_status", {"job_id": "j1", "wait_seconds": 0})
+    assert len(out) <= MAX_RESULT and json.loads(out)["plan"].endswith(f"full text: {plan.path}")
+    listing = call("review_plan", {"name": "big"})
+    assert len(listing) <= MAX_RESULT and listing.endswith(f"full text: {plan.path}")
+    assert _cap("short", "f") == "short" and len(_fit({"a": "y" * 10000, "b": 1}, "f.log")) <= MAX_RESULT
+
+
+def test_manual_test_status_is_the_short_report(tmp_path):
+    from testharness.cli import manual_test_report
+    summary = {"confirmed_bugs": [{"severity": "low", "title": "Small"}] * 10 + [{"severity": "high", "title": "Crash"}],
+               "coverage": {"activity_coverage_pct": 62.5}, "plan": "/ws/plans/demo.yaml", "proposed_cases": ["TC1"] * 23,
+               "report": "/run/report.html", "manual_checklist": "/run/manual_checklist.md",
+               "tester": {"sessions": 30, "results": {"pass": 25, "fail": 2, "suspect": 2, "blocked": 1},
+                          "suspects": ["a", "b"], "report": "/run/tester_report.md"}}
+    report = manual_test_report(summary)
+    lines = report.splitlines()
+    assert lines[0] == "RESULT: FAIL" and lines[2] == "CONFIRMED BUGS: 11" and lines[3] == "- [high] Crash"
+    assert "- 3 more in report.html" in report and "SUSPECT (a person should look): 2" in report
+    assert "COVERAGE: 62.5% of activities" in report and "PROPOSED CASES: 23" in report
+    assert "report /run/report.html; tester_report /run/tester_report.md; manual_checklist /run/manual_checklist.md; " \
+           "plan /ws/plans/demo.yaml" in report and len(report) < 1000
+    call, _ = _bridge(tmp_path, kind="manual_test", final_text=report)
+    out = json.loads(call("android_test_status", {"job_id": "j1", "wait_seconds": 0}))
+    assert out["report"] == report and "plan" not in out and "tests_dir" not in out
 
 
 def test_pytest_summary_keeps_failures_and_totals_only():
@@ -530,13 +586,55 @@ def test_pytest_summary_keeps_failures_and_totals_only():
     assert "PASSED" not in s and s.splitlines()[-1] == "30 failed, 70 passed in 9s" and len(s.splitlines()) == 20
 
 
-def test_cli_final_text_is_capped(tmp_path, monkeypatch):
-    from contextlib import nullcontext
-    from testharness.cli import main
-    bugs = [{"severity": "low", "title": "Small"}] * 20 + [{"severity": "high", "title": "Crash"}]
-    monkeypatch.setattr(loop, "test_app", lambda opts, say=print: {
-        "confirmed_bugs": bugs, "steps": 1, "tester": {"suspects": [f"s{i}" for i in range(9)]}})
-    monkeypatch.setitem(sys.modules, "testharness.monitor", NS(Recorder=lambda path: nullcontext()))
-    main(["-c", str(tmp_path / "h.toml"), "--run-dir", str(tmp_path / "r"), "test-app", PKG])
-    text = json.loads((tmp_path / "r" / "result.json").read_text())["final_text"]
-    assert "FINDINGS: [high] Crash;" in text and "13 more in the report" in text and "4 more" in text
+def test_subagent_stays_cheap():
+    """Haiku, and only local-tester tools: it cannot read report files into Claude's context."""
+    from pathlib import Path
+    text = (Path(__file__).resolve().parents[1] / ".claude" / "agents" / "android-tester.md").read_text()
+    front = dict(line.split(": ", 1) for line in text.split("---")[1].strip().splitlines())
+    tools = [t.strip() for t in front["tools"].split(",")]
+    assert front["model"] == "haiku" and front["name"] == "android-tester"
+    assert all(t.startswith("mcp__local-tester__") for t in tools) and "mcp__local-tester__android_manual_test" in tools
+    assert "mcp__local-tester__approve_cases" not in tools          # only the human approves
+
+
+# ── the real pipeline on bugscout's simulated phone ─────────────────────────────────────
+def test_test_app_end_to_end_on_the_simulated_phone(tmp_path, monkeypatch):
+    """Real explorer, judge, charters, sessions, replays, notebook, report and plan, against
+    bugscout's FakeDevice (a crash on Save, a blank screen, an ANR, "Version null", a switch that
+    never changes). Catches wiring the unit fakes cannot: duplicate bugs, report layout, plan export."""
+    from functools import partial
+
+    from bugscout.fake_device import PACKAGE as DEMO, FakeDevice
+    from bugscout.session import Session
+
+    import testharness.explore.coverage as cov
+    import testharness.explore.run as run_mod
+    from testharness.cli import manual_test_report
+    from testharness.plans import plan_path
+
+    class Phone(FakeDevice):
+        def __init__(self, serial=None):
+            super().__init__()
+            self.helper_reads = self.fallback_reads = 0
+
+    monkeypatch.setattr(run_mod, "DroidDevice", Phone)
+    monkeypatch.setattr(run_mod, "Session", partial(Session, sleep=lambda s: None))
+    monkeypatch.setattr(cov, "declared_activities", lambda serial, package: [])     # would call adb
+    opts = loop.TesterOptions(package=DEMO, out_dir=tmp_path / "run", workspace=tmp_path / "ws", steps=60, settle_s=0,
+                              scenarios=(), performance=False, feature_charters=False, plan="demo", record_video=False)
+    summary = loop.test_app(opts, say=lambda *a: None)
+
+    t = summary["tester"]
+    assert t["sessions"] >= 10 and t["results"]["blocked"] == 0
+    titles = [b["title"] for b in summary["confirmed_bugs"]]
+    assert len(titles) == len(set(titles)) and sum("NullPointerException" in x for x in titles) == 1   # filed once
+    assert any("Notifications" in x for x in titles)                         # the switch that never changes
+    md = (tmp_path / "run" / "tester_report.md").read_text()
+    assert "(already reported)" in md and all(line.count("|") == 5 for line in md.splitlines() if line.startswith("|"))
+    plan = Plan.load(plan_path(tmp_path / "ws", "demo"))
+    assert all(c.status == "proposed" and c.verified() for c in plan.cases)
+    assert {"navigation", "bug", "tester"} <= {c.tags[0] for c in plan.cases}
+    plan.set_status("approved")
+    compile(plan.compile(), "generated.py", "exec")
+    report = manual_test_report(summary)
+    assert report.startswith("RESULT: FAIL") and len(report) < 2000 and "FILES: report " in report

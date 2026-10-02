@@ -38,6 +38,7 @@ class Outcome:
     detail: str = ""
     signature: str = ""            # the screen oracle's signature, so one problem is one bug
     suspect: bool = False          # the model's expectation, not a deterministic oracle
+    elements: list[str] = field(default_factory=list)   # what the screen oracle pointed at
 
 
 @dataclass
@@ -315,7 +316,7 @@ class SessionRunner:
                        and not (r.elements and set(r.elements) <= typed)]   # what we typed is not the app's fault
                 if new:
                     r = new[0]
-                    return Outcome(r.rule, r.severity, r.title, r.detail, r.signature)
+                    return Outcome(r.rule, r.severity, r.title, r.detail, r.signature, elements=list(r.elements))
                 ok = True
             else:
                 raise ValueError(check)
@@ -485,7 +486,8 @@ class SessionRunner:
             return SessionResult(charter, "blocked", str(e), ops=self.ops)
         except _Failed as e:
             out = e.outcome
-            return SessionResult(charter, "suspect" if out.suspect else "fail", f"{out.title}: {out.detail}".strip(": "),
+            detail = (out.detail.strip().splitlines() or [""])[0][:120]   # stack traces stay in the report
+            return SessionResult(charter, "suspect" if out.suspect else "fail", f"{out.title}: {detail}".strip(": "),
                                  outcome=out, ops=self.ops)
         return SessionResult(charter, "pass", f"{self._count_checks()} check(s) passed", ops=self.ops)
 
@@ -509,8 +511,11 @@ class SessionRunner:
         """Replay a failed session; keep the bug only if the same rule fires again."""
         if result.status != "fail":
             return result
-        again = self.replay(result.ops)
         out = result.outcome
+        if out.signature and out.signature in self.known:     # the explorer or an earlier session has it
+            result.notes += " (already reported)"
+            return result
+        again = self.replay(result.ops)
         if again is None or again.rule != out.rule:
             result.status, result.notes = "suspect", f"{result.notes} (seen once, not reproduced on replay)"
             self.log.append(f"{result.charter.title}: {out.title} (seen once, not confirmed)")
@@ -540,7 +545,11 @@ class SessionRunner:
             f = result.finding
             steps = result.steps(self.pkg)
             if not op_steps(result.ops[-1], self.pkg) or result.ops[-1].kind != "check":
-                steps += _alive(self.pkg)
+                gone = _fixed_check(result.outcome, self.pkg)
+                if gone is None:                # no assert can see this bug: a repro would pass from day one
+                    result.notes += " (no repro case: check by hand)"
+                    return None
+                steps += _alive(self.pkg) + gone
             return (f"Bug {f.id}: {f.title}"[:120], steps,
                     f"Fixed when this passes. Found: [{f.severity}] {f.detail}"[:300], ["bug", c.technique])
         if result.status == "pass" and result.checks:
@@ -549,6 +558,19 @@ class SessionRunner:
                 steps += _alive(self.pkg)
             return c.title[:120], steps, EXPECTED.get(c.technique, c.expect or c.title), ["tester", c.technique]
         return None
+
+
+def _fixed_check(out: Outcome, package: str) -> list[str] | None:
+    """Steps that fail while a screen-oracle bug is still there, so its repro case stays red until
+    the fix. [] when staying alive is the check (crashes, ANRs); None when no assert can see it."""
+    if out.rule in ("forbidden_text", "placeholder_text") and out.elements:
+        return [f"assert not device.exists(text={out.elements[0][:40]!r}, contains=True)"]
+    if out.rule in ("overlapping_controls", "offscreen_control", "truncated_text"):
+        return [f"assert not [p for p in device.layout_problems(package={package!r}) if p[0] == {out.rule!r}], "
+                f"{out.title!r}"]
+    if out.rule == "no_feedback":
+        return None
+    return []
 
 
 EXPECTED = {

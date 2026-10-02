@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 import uuid
+from functools import partial
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
@@ -24,6 +25,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 HARNESS_DIR = Path(__file__).resolve().parents[2]
 MAX_WAIT = 540  # stay under typical MCP client tool-call timeouts; callers loop on status
+MAX_RESULT = 4000  # characters per tool result: Claude pays for every one, on every later turn too
 
 
 def _alive(pid: int) -> bool:
@@ -53,6 +55,26 @@ def _progress(job_dir: Path) -> dict:
             if ev["event"] == "tool":
                 last = f"{ev['name']} ({'error' if ev.get('is_error') else 'ok'})"
     return {"step": step, "last_tool": last}
+
+
+def _fit(out: dict, full: str | dict, limit: int = MAX_RESULT) -> str:
+    """JSON for Claude, at most `limit` characters: the longest text field is cut, with a note
+    naming the file that has everything (`full`: one path, or {field: path, "*": default})."""
+    dump = partial(json.dumps, ensure_ascii=False)          # "·" as itself, not a 6-character escape
+    text = dump(out)
+    while len(text) > limit:
+        key = max((k for k, v in out.items() if isinstance(v, str)), key=lambda k: len(out[k]), default=None)
+        if key is None or len(out[key]) < 200:
+            break
+        keep = max(100, len(out[key]) - (len(text) - limit) - 120)
+        where = full.get(key, full.get("*", "")) if isinstance(full, dict) else full
+        out[key] = out[key][:keep] + f"\n... cut to fit; full text: {where}"
+        text = dump(out)
+    return text
+
+
+def _cap(text: str, full: str, limit: int = MAX_RESULT) -> str:
+    return text if len(text) <= limit else text[:limit - 120] + f"\n... cut to fit; full text: {full}"
 
 
 def _pytest_summary(output: str, limit: int = 20) -> str:
@@ -88,7 +110,7 @@ def build_server(config: Path, workspace: Path, jobs_dir: Path) -> MCPServer:
                 out.append(job["job_id"])
         return out
 
-    def start_job(cli_args: list[str], task: str, plan: str = "") -> str:
+    def start_job(cli_args: list[str], task: str, plan: str = "", kind: str = "agent") -> str:
         job_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
         d = jobs_dir / job_id
         d.mkdir(parents=True)
@@ -99,7 +121,7 @@ def build_server(config: Path, workspace: Path, jobs_dir: Path) -> MCPServer:
                                     stdin=subprocess.DEVNULL, start_new_session=True,
                                     env={**os.environ, "NO_COLOR": "1"})
         (d / "job.json").write_text(json.dumps({"job_id": job_id, "pid": proc.pid, "task": task, "plan": plan,
-                                                "workspace": str(workspace), "started": time.time()}))
+                                                "kind": kind, "workspace": str(workspace), "started": time.time()}))
         return job_id
 
     def load_plan(name: str):
@@ -117,11 +139,16 @@ def build_server(config: Path, workspace: Path, jobs_dir: Path) -> MCPServer:
             out = {"job_id": job_id, "status": "done", "finished": result["finished"], "steps": result["steps"],
                    "report": result["final_text"], "tests_dir": job["workspace"],
                    "elapsed_seconds": round(time.time() - job["started"])}
-            if job.get("plan"):
+            if job.get("kind") == "manual_test":
+                out.pop("tests_dir")             # its report already names the plan and files; nothing more
+                if job.get("plan"):
+                    out["next"] = ("Relay the report. The proposed cases need the user's approval; "
+                                   "review_plan(name) lists them, review_plan(name, case_id) shows one case's steps.")
+            elif job.get("plan"):
                 try:
-                    out["plan"] = load_plan(job["plan"]).digest()      # not every step: ~15k tokens on a big run
-                    out["next"] = ("Tell the user what is awaiting review and ask which to approve. Do not approve "
-                                   "on their behalf. review_plan(name, case_ids) shows the steps of chosen cases.")
+                    out["plan"] = load_plan(job["plan"]).render_compact()    # no steps: ~10x shorter
+                    out["next"] = ("Show the user these cases and ask which to approve. Do not approve on their "
+                                   "behalf. review_plan(name, case_id) shows one case's steps.")
                 except Exception as e:  # noqa: BLE001
                     out["plan_error"] = str(e)
             return out
@@ -131,6 +158,13 @@ def build_server(config: Path, workspace: Path, jobs_dir: Path) -> MCPServer:
             return {"job_id": job_id, "status": "crashed", "log_tail": tail, "log": str(d / "stdout.log")}
         return {"job_id": job_id, "status": "running", **_progress(d),
                 "elapsed_seconds": round(time.time() - job["started"])}
+
+    def status_json(job_id: str, wait_seconds: int) -> str:
+        from ..plans import plan_path
+        d = job_dir(job_id)
+        plan = json.loads((d / "job.json").read_text()).get("plan")
+        full = {"*": str(d / "stdout.log"), **({"plan": str(plan_path(workspace, plan))} if plan else {})}
+        return _fit(status(job_id, wait_seconds), full)
 
     @server.tool()
     def android_test(task: str, app_package: str = "", wait_seconds: int = MAX_WAIT, allow_parallel: bool = False) -> str:
@@ -143,7 +177,7 @@ def build_server(config: Path, workspace: Path, jobs_dir: Path) -> MCPServer:
             raise ToolError(f"job {busy[0]} is still running on the device; check it with android_test_status "
                             "or stop it with android_test_stop")
         full_task = task + (f"\n\nApp package under test: {app_package}" if app_package else "")
-        return json.dumps(status(start_job(["run", full_task], full_task), wait_seconds))
+        return status_json(start_job(["run", full_task], full_task), wait_seconds)
 
     @server.tool()
     def android_plan(name: str, goal: str, app_package: str = "", wait_seconds: int = MAX_WAIT) -> str:
@@ -157,7 +191,7 @@ def build_server(config: Path, workspace: Path, jobs_dir: Path) -> MCPServer:
         if busy:
             raise ToolError(f"job {busy[0]} is still running on the device")
         args = ["plan", name, goal] + (["--app", app_package] if app_package else [])
-        return json.dumps(status(start_job(args, goal, plan=name), wait_seconds))
+        return status_json(start_job(args, goal, plan=name), wait_seconds)
 
     @server.tool()
     def android_manual_test(app_package: str, minutes: int = 20, plan: str = "", wait_seconds: int = MAX_WAIT) -> str:
@@ -171,14 +205,19 @@ def build_server(config: Path, workspace: Path, jobs_dir: Path) -> MCPServer:
         if busy:
             raise ToolError(f"job {busy[0]} is still running on the device")
         args = ["test-app", app_package, "--minutes", str(minutes)] + (["--plan", plan] if plan else [])
-        return json.dumps(status(start_job(args, f"manual test of {app_package}", plan=plan), wait_seconds))
+        return status_json(start_job(args, f"manual test of {app_package}", plan=plan, kind="manual_test"),
+                           wait_seconds)
 
     @server.tool()
-    def review_plan(name: str, case_ids: list[str] | None = None) -> str:
-        """Show a test plan's cases and status. With `case_ids`, also their steps (ask only for the
-        cases the user wants to inspect: a full plan with steps can be tens of thousands of tokens)."""
+    def review_plan(name: str, case_id: str = "") -> str:
+        """A test plan's cases, one line each (id | status | title | tags). With `case_id`, that one
+        case's expected result and steps. (Every case with steps can be tens of thousands of tokens.)"""
         plan = load_plan(name)
-        return plan.render(with_steps=bool(case_ids), ids=case_ids or None)
+        if case_id:
+            if not any(c.id == case_id for c in plan.cases):
+                raise ToolError(f"no case {case_id!r} in plan {name!r}")
+            return _cap(plan.render(ids=[case_id]), str(plan.path))
+        return _cap(plan.render_compact(), str(plan.path))
 
     @server.tool()
     def approve_cases(name: str, case_ids: list[str], reject: bool = False) -> str:
@@ -204,13 +243,14 @@ def build_server(config: Path, workspace: Path, jobs_dir: Path) -> MCPServer:
             test_file, code, output = build(load_plan(name), workspace, run=run)
         except PlanError as e:
             raise ToolError(str(e)) from e
-        return json.dumps({"test_file": str(test_file), "exit_code": code, "summary": _pytest_summary(output)})
+        return _fit({"test_file": str(test_file), "exit_code": code, "summary": _pytest_summary(output)},
+                    f"pytest {test_file}")
 
     @server.tool()
     def android_test_status(job_id: str, wait_seconds: int = MAX_WAIT) -> str:
         """Status of a job. Waits up to `wait_seconds` (max 540) for it to finish, so each call covers
         several minutes; keep the default. 'done' includes the agent's short report."""
-        return json.dumps(status(job_id, wait_seconds))
+        return status_json(job_id, wait_seconds)
 
     @server.tool()
     def android_test_stop(job_id: str) -> str:
@@ -234,8 +274,8 @@ def build_server(config: Path, workspace: Path, jobs_dir: Path) -> MCPServer:
             proc = subprocess.run(cmd, cwd=workspace, capture_output=True, text=True, timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
             raise ToolError(f"tests did not finish within {timeout_seconds}s")
-        return json.dumps({"exit_code": proc.returncode, "summary": _pytest_summary(proc.stdout + proc.stderr),
-                           "tests_dir": str(workspace)})
+        return _fit({"exit_code": proc.returncode, "summary": _pytest_summary(proc.stdout + proc.stderr),
+                     "tests_dir": str(workspace)}, f"pytest in {workspace}")
 
     return server
 
