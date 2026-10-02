@@ -146,6 +146,20 @@ def build_server(config: Path, workspace: Path, jobs_dir: Path) -> MCPServer:
         return json.dumps(status(start_job(args, goal, plan=name), wait_seconds))
 
     @server.tool()
+    def android_manual_test(app_package: str, minutes: int = 20, plan: str = "", wait_seconds: int = 0) -> str:
+        """Start the virtual manual tester on the device: it maps the app, runs test sessions
+        (bad input, data surviving a restart, double submits, switches keeping state, back
+        navigation, and feature tests the local model proposes), replays every failure to confirm
+        it, then runs the environment and performance passes. `minutes` is the session budget.
+        With `plan`, passing sessions and confirmed bugs become PROPOSED cases there for the
+        human to review. Poll with android_test_status."""
+        busy = running_jobs()
+        if busy:
+            raise ToolError(f"job {busy[0]} is still running on the device")
+        args = ["test-app", app_package, "--minutes", str(minutes)] + (["--plan", plan] if plan else [])
+        return json.dumps(status(start_job(args, f"manual test of {app_package}", plan=plan), wait_seconds))
+
+    @server.tool()
     def review_plan(name: str) -> str:
         """Show a test plan's cases with their steps and status (proposed / approved / rejected)."""
         return load_plan(name).render()

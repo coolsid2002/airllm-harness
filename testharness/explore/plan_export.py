@@ -141,7 +141,7 @@ def export(plan: Plan, package: str, graph: ScreenGraph, findings: list[Finding]
         existing.add(title)
 
     for f in findings:
-        if f.status != "confirmed":
+        if f.status != "confirmed" or f.kind == "tester":   # the test session writes those cases itself
             continue
         title = f"Bug {f.id}: {f.title}"[:120]
         if title in existing:

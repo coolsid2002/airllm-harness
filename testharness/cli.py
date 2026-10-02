@@ -3,6 +3,7 @@
   testharness tools                    list every tool the configured MCP servers expose
   testharness call SERVER__TOOL JSON   call one tool by hand (good for checking a new server)
   testharness run "TASK"               run the testing agent on a task
+  testharness test-app PACKAGE         virtual manual tester: test sessions over the app's map
 """
 
 from __future__ import annotations
@@ -128,6 +129,49 @@ async def cmd_run(cfg, errlog, task: str, run_dir: Path) -> int:
     return 0 if result.finished else 1
 
 
+def _test_app(args) -> int:
+    from .explore.spec import load_spec
+    from .monitor import Recorder
+    from .tester import loop
+    cfg_dir = Path(args.config).resolve().parent
+    workspace = Path(args.workspace or os.environ.get("WORKSPACE") or cfg_dir / "tests_out").resolve()
+    out = Path(args.run_dir).resolve() if args.run_dir else \
+        cfg_dir.parent / "runs" / f"test-app-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    scenarios = () if args.scenarios == "none" else tuple(p.strip() for p in args.scenarios.split(",") if p.strip())
+    opts = loop.TesterOptions(
+        package=args.package, out_dir=out, steps=args.steps, policy=args.policy, scenarios=scenarios,
+        plan=args.plan, workspace=workspace, apk=args.apk, serial=args.serial, sandbox=args.sandbox,
+        credentials=json.loads(Path(args.creds).read_text()) if args.creds else None,
+        spec=load_spec(args.spec), performance=not args.no_perf, minutes=args.minutes,
+        max_charters=args.max_charters, feature_charters=not args.no_feature_charters)
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        with Recorder(out / "usage.jsonl"):
+            summary = loop.test_app(opts)
+    except Exception as e:  # noqa: BLE001 - the bridge polls for result.json; say why there is no report
+        if args.run_dir:
+            (out / "result.json").write_text(json.dumps({"finished": False, "steps": 0,
+                                                         "final_text": f"RESULT: BLOCKED\nNOTES: {e}"}))
+        raise
+    tester = summary.get("tester", {})
+    res = tester.get("results", {})
+    text = (f"RESULT: {'FAIL' if summary['confirmed_bugs'] else 'PASS'}\n"
+            f"SESSIONS: {tester.get('sessions', 0)} ({res.get('pass', 0)} passed, {res.get('fail', 0)} confirmed "
+            f"failures, {res.get('suspect', 0)} suspect, {res.get('blocked', 0)} blocked)\n"
+            "FINDINGS: " + ("; ".join(f"[{b['severity']}] {b['title']}" for b in summary["confirmed_bugs"]) or "none")
+            + f"\nSUSPECT (needs a person): {'; '.join(tester.get('suspects', [])) or 'none'}"
+            + f"\nREPORT: {tester.get('report', summary.get('report'))}"
+            + (f"\nPLAN: {summary['plan']} ({len(summary['proposed_cases'])} proposed case(s), not approved)"
+               if summary.get("plan") else ""))
+    if args.run_dir:
+        (out / "result.json").write_text(json.dumps({"finished": True, "steps": summary.get("steps", 0),
+                                                     "final_text": text}))
+    print("\n" + text)
+    if summary.get("plan"):
+        print(f"\nreview: testharness -w {workspace} cases {args.plan}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="testharness", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -180,6 +224,24 @@ def main(argv: list[str] | None = None) -> int:
     p_exp.add_argument("--spec", help="app spec YAML: forbidden text, must-reach screens, credentials, flows")
     p_exp.add_argument("--no-perf", action="store_true", help="skip the cold-start / jank / memory pass")
     p_exp.add_argument("--scenario-screens", type=int, default=8, help="screens the scenario passes cover")
+    p_test = sub.add_parser("test-app", help="virtual manual tester: learn the app, run test sessions, report")
+    p_test.add_argument("package", help="package under test, e.g. com.example.app")
+    p_test.add_argument("--apk", default="", help="install this APK first")
+    p_test.add_argument("--minutes", type=float, default=20, help="time for test sessions (learning is extra)")
+    p_test.add_argument("--max-charters", type=int, default=40, help="most test sessions to run")
+    p_test.add_argument("--no-feature-charters", action="store_true",
+                        help="only the deterministic techniques: no local model needed")
+    p_test.add_argument("--steps", type=int, default=150, help="actions to spend learning the app")
+    p_test.add_argument("--policy", choices=["heuristic", "local", "hybrid"], default="heuristic",
+                        help="who picks the next untried action while learning")
+    p_test.add_argument("--scenarios", default="process_death,rotation,offline",
+                        help="comma list of scenario passes, or 'none'")
+    p_test.add_argument("--plan", default="", help="add regression and repro cases to this plan for approval")
+    p_test.add_argument("--sandbox", action="store_true", help="disposable account: allow buy/delete/send taps")
+    p_test.add_argument("--creds", help="JSON file with a test account (email, username, password ...)")
+    p_test.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL"))
+    p_test.add_argument("--spec", help="app spec YAML: forbidden text, must-reach screens, credentials, flows")
+    p_test.add_argument("--no-perf", action="store_true", help="skip the cold-start / jank / memory pass")
     p_ci = sub.add_parser("ci", help="install a build and run a plan's approved tests (JUnit report, flaky re-runs)")
     p_ci.add_argument("plan")
     p_ci.add_argument("--apk", help="install this build first")
@@ -215,6 +277,9 @@ def main(argv: list[str] | None = None) -> int:
         if summary.get("plan"):
             print(f"\nreview: testharness -w {workspace} cases {args.plan}")
         return 0
+
+    if args.cmd == "test-app":
+        return _test_app(args)
 
     if args.cmd == "monitor":
         from .monitor import live

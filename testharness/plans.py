@@ -191,7 +191,8 @@ def build(plan: Plan, workspace: Path, run: bool = True, python: str = sys.execu
     does not fail the build. `junit` writes a JUnit XML report of the first run for CI."""
     from .servers.android import install_test_support
     install_test_support(workspace)   # the generated steps need the current droid.py, not a stale copy
-    test_file = workspace / "tests" / f"test_{re.sub(r'\\W+', '_', plan.name)}.py"
+    stem = re.sub(r"\W+", "_", plan.name)            # outside the f-string: Python 3.11 has no backslashes there
+    test_file = workspace / "tests" / f"test_{stem}.py"
     test_file.parent.mkdir(parents=True, exist_ok=True)
     test_file.write_text(plan.compile())
     if not run:
