@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "local-tester": {
+      "type": "stdio",
+      "command": "bash",
+      "args": ["cloud/mcp-local-tester.sh"]
+    }
+  }
+}

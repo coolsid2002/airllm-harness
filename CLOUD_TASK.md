@@ -1,5 +1,7 @@
 # Cloud task: finish the virtual manual tester
 
+Read CLAUDE.md first (project context, layout, rules). Environment setup is in cloud/README.md.
+
 Create a branch `virtual-tester`; when done, push it and open a PR into main. End commit messages
 with "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" and the PR body with
 "🤖 Generated with [Claude Code](https://claude.com/claude-code)".
@@ -94,6 +96,36 @@ like a manual QA tester on any Android app. Already in the repo:
    charter generation, each technique's pass and fail path, replay confirmation (a flaky failure is
    not confirmed), model-answer parsing and fallback, notebook new/still-open/not-reproduced, CLI arg
    parsing. Full suite must pass.
+
+5. Keep the Claude side cheap. `.claude/agents/android-tester.md` is the Claude Code subagent that
+   drives these tools (also installed on the user's Mac as `~/.claude/agents/android-tester.md`). It
+   runs on Haiku and its `tools:` list holds only `local-tester` MCP tools, so it can't read files:
+   keep both exactly that way. Claude's cost for a whole-app run should be the start call, a few
+   status polls and one short report. Today a finished plan job returns the full plan with every step
+   (a 36-case plan is ~24k chars / ~6k tokens), and the agent relays it verbatim into the main
+   conversation.
+   - In `servers/claude_bridge.py`, finished-job `status()` returns a compact plan: counts by status
+     and tag, plus one line per case (`id | status | title | tags`), no steps. Add a `Plan` method for
+     this (e.g. `render_compact()`) next to `render()`.
+   - `review_plan(name, case_id="")`: without `case_id` returns the compact view; with it, the full
+     steps of that one case.
+   - The new `android_manual_test` job's finished status returns a short report only: confirmed bugs
+     (severity + one-line title), suspect count, sessions pass/fail/blocked, coverage %, proposed case
+     count, and paths of report.html / tester_report.md / manual_checklist.md / the plan. Never file
+     contents or graph data.
+   - Cap every bridge tool result (e.g. 4,000 chars, truncated with a note naming the full file).
+   - Update `.claude/agents/android-tester.md`: add `mcp__local-tester__android_manual_test` to
+     `tools:`, describe the whole-app flow (start once; poll with `wait_seconds=540` and no other
+     calls in between; reply with the short report) and relay the compact plan instead of the full
+     text ("ask me to show any case's steps"). Keep `model: haiku` and no file-reading tools.
+   - Tests: a synthetic 36-case plan's compact render stays under ~3,000 chars (`android/tests_out`
+     is gitignored, so build the plan in the test), `review_plan` with and without `case_id`, the
+     result cap, and the agent file's frontmatter has `model: haiku` and only `mcp__local-tester__*`
+     tools.
+   - In the PR description, tell the user to copy the updated agent file to
+     `~/.claude/agents/android-tester.md` on the Mac.
+   - If the device stage ran, also try the real Claude path once: ask the `android-tester` subagent to
+     run `android_manual_test` on `com.testharness.demo` and note in the PR how long the reply was.
 
 Constraints: match existing code style (concise docstrings explaining why, no new dependencies).
 Never approve plan cases (only a human does). Keep model calls small (the local 7B model is slow).
