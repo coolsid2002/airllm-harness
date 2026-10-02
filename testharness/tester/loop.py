@@ -20,6 +20,7 @@ from pathlib import Path
 from ..explore.oracles import installed
 from ..explore.run import ExploreOptions, environment, learn, performance, prepare, wrap_up
 from . import charters as ch
+from .artemis import Artemis
 from .notebook import Notebook
 from .session import SessionResult, SessionRunner
 
@@ -29,6 +30,8 @@ class TesterOptions(ExploreOptions):
     minutes: float = 20.0              # time for test sessions (learning and wrap-up are extra)
     max_charters: int = 40
     feature_charters: bool = True      # ask the local model for feature tests (needs the model)
+    artemis: bool = True               # let Artemis carry out feature tests when it can run here
+    artemis_profile: str = "flash"     # "flash" (fast, ~5 s a step) or "pro" (plans and verifies; slower)
 
 
 def run_sessions(runner: SessionRunner, charters: list[ch.Charter], deadline: float, max_charters: int,
@@ -66,6 +69,16 @@ def tester_report(package: str, results: list[SessionResult], changes: dict) -> 
     return "\n".join(lines) + "\n"
 
 
+def artemis_for(opts: TesterOptions, say=print) -> Artemis | None:
+    """Artemis for feature tests, or None (then the local model drives them step by step)."""
+    if not opts.artemis:
+        return None
+    artemis = Artemis(serial=opts.serial, traces_dir=opts.out_dir / "artemis", profile=opts.artemis_profile)
+    why = artemis.unavailable()
+    say(f"feature tests: Artemis ({opts.artemis_profile})" if not why else f"feature tests without Artemis: {why}")
+    return None if why else artemis
+
+
 def test_app(opts: TesterOptions, say=print) -> dict:
     opts.use_model = opts.use_model or opts.feature_charters
     ctx = prepare(opts, say)
@@ -80,6 +93,8 @@ def test_app(opts: TesterOptions, say=print) -> dict:
             say(f"local model proposed {len(features)} feature test(s)" if features else
                 "no feature tests from the local model (not available here?): deterministic techniques only")
             charters += features
+        if any(c.technique == "feature" for c in charters):
+            ctx.artemis = artemis_for(opts, say)
         charters = ch.prioritise(charters, graph, notebook)
         say(f"test sessions: {len(charters)} charter(s), up to {opts.max_charters} in {opts.minutes:g} min")
         runner = SessionRunner(ctx, {f.signature for f in ctx.findings})

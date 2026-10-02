@@ -166,7 +166,8 @@ CHARTER_TOOL = {
         "type": "object",
         "properties": {"charters": {"type": "array", "description":
                                     'list of {"screen": <screen number>, "goal": "<what to do, in one sentence>", '
-                                    '"expect": "<what must be true afterwards, observable on screen>"}'}},
+                                    '"expect": "<what must be true afterwards, observable on screen>", '
+                                    '"expect_visible": ["<exact text that will be on screen afterwards>"]}'}},
         "required": ["charters"],
     },
 }
@@ -209,8 +210,12 @@ def from_model(graph, llm, max_charters: int = 8) -> list[Charter]:
         path = graph.shortest_path(sig)
         if not goal or path is None:
             continue
+        texts = item.get("expect_visible")
+        texts = [texts] if isinstance(texts, str) else texts if isinstance(texts, list) else []
+        texts = [str(t).strip()[:60] for t in texts if str(t).strip()] + re.findall(r'"([^"]{2,60})"', expect)
         out.append(Charter(key=f"feature|{_name(graph, sig)}|{goal[:60].lower()}", technique="feature",
-                           title=goal[:100], screen=sig, path=path, goal=goal, expect=expect))
+                           title=goal[:100], screen=sig, path=path, goal=goal, expect=expect,
+                           params={"expect_visible": list(dict.fromkeys(texts))[:3]}))
     return out
 
 

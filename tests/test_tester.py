@@ -638,3 +638,181 @@ def test_test_app_end_to_end_on_the_simulated_phone(tmp_path, monkeypatch):
     compile(plan.compile(), "generated.py", "exec")
     report = manual_test_report(summary)
     assert report.startswith("RESULT: FAIL") and len(report) < 2000 and "FILES: report " in report
+
+
+# ── Artemis as the hands for feature tests (tester/artemis.py) ───────────────────────────
+from testharness.tester.artemis import Artemis, ArtemisRun, ArtemisStep, read_run, to_step  # noqa: E402
+
+ARTEMIS_SCHEMA = """CREATE TABLE sessions (session_id TEXT PRIMARY KEY, initial_goal TEXT, start_time REAL,
+    end_time REAL, status TEXT, device_info TEXT, video_filepath TEXT);
+CREATE TABLE steps (step_id TEXT PRIMARY KEY, session_id TEXT, step_number INTEGER, timestamp REAL,
+    pre_image_name TEXT, post_image_name TEXT, summary TEXT, action_taken TEXT, operator_raw_thinking TEXT,
+    operator_native_thinking TEXT, last_execution_result TEXT, extra_metadata TEXT);"""
+
+# What Artemis Flash records for "add an item called Milk" on the fake app (see action_executor.py).
+MILK = [
+    {"action": "click", "args": {"target": 0}, "normalized_coordinates": [92, 433], "target_text": "Add",
+     "target_resource_id": f"{PKG}:id/add", "target_class": "android.widget.Button"},
+    {"action": "input_text", "args": {"text": "Milk", "target": 0}, "normalized_coordinates": [277, 433],
+     "target_text": "", "target_resource_id": f"{PKG}:id/name", "target_class": "android.widget.EditText"},
+    {"action": "click", "args": {"target": 1}, "normalized_coordinates": [370, 433], "target_text": "Save",
+     "target_resource_id": f"{PKG}:id/save", "target_class": "android.widget.Button"},
+    {"action": "report_task_status", "args": {"status": "completed", "explanation": "Milk is in the list"}},
+]
+
+
+def _write_trace(db, session_id, actions, status="completed"):
+    import sqlite3
+    db.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db) as conn:
+        if not conn.execute("SELECT name FROM sqlite_master WHERE name='steps'").fetchone():
+            conn.executescript(ARTEMIS_SCHEMA)
+        conn.execute("INSERT INTO sessions (session_id, status) VALUES (?, ?)", (session_id, status))
+        for n, a in enumerate(actions, 1):
+            conn.execute("INSERT INTO steps (step_id, session_id, step_number, action_taken) VALUES (?, ?, ?, ?)",
+                         (f"{session_id}-{n}", session_id, n, json.dumps(a)))
+
+
+def test_artemis_trace_becomes_steps(tmp_path):
+    _write_trace(tmp_path / "data_engine.db", "s1", MILK)
+    _write_trace(tmp_path / "data_engine.db", "other", MILK[:1], status="failed")
+    run = read_run(tmp_path, "s1")
+    assert run.status == "completed" and run.explanation == "Milk is in the list"
+    assert [(s.action, s.rid, s.text) for s in run.actions] == [("click", "add", "Add"), ("input_text", "name", "Milk"),
+                                                                ("click", "save", "Save")]
+    assert run.actions[0].point == (92, 433) and run.actions[0].cls == "Button"
+    assert to_step({"action": "press_key", "args": {"key": "BACK"}}).text == "back"
+    assert to_step({"action": "swipe", "args": {"direction": "up"}}).direction == "up"
+    assert to_step({}) is None and read_run(tmp_path / "none", "s1").status == "error"
+
+
+def test_artemis_trace_contract_with_artemis_own_storage(tmp_path):
+    """Write a trace with vendor/artemis' own StorageManager (its venv), read it with read_run."""
+    import subprocess
+    from testharness.tester.artemis import DEFAULT_HOME
+    python = DEFAULT_HOME / ".venv" / "bin" / "python"
+    if not python.exists():
+        pytest.skip("Artemis venv not installed (bash cloud/bootstrap.sh --artemis)")
+    script = f"""
+import json, sys
+from artemis.data_engine.storage import StorageManager
+from artemis.data_engine.models import SessionMetadata, StepRecord
+m = StorageManager({str(tmp_path / 'data_engine.db')!r}, {str(tmp_path)!r})
+m.create_session(SessionMetadata(session_id="s2", initial_goal="add milk", status="completed"))
+for n, a in enumerate(json.loads(sys.argv[1]), 1):
+    m.create_step(StepRecord(step_id=f"st{{n}}", session_id="s2", step_number=n, action_taken=a))
+"""
+    done = subprocess.run([str(python), "-c", script, json.dumps(MILK)], cwd=DEFAULT_HOME, capture_output=True,
+                          text=True, timeout=120)
+    assert done.returncode == 0, done.stderr[-800:]
+    run = read_run(tmp_path, "s2")
+    assert run.status == "completed" and [s.rid for s in run.actions] == ["add", "name", "save"]
+
+
+def test_artemis_cli_plumbing(tmp_path):
+    """A fake Artemis executable: the tester passes the session id, traces path and app lock."""
+    home = tmp_path / "artemis"
+    (home / ".venv" / "bin").mkdir(parents=True)
+    fake = home / ".venv" / "bin" / "python"
+    fake.write_text(f"""#!{sys.executable}
+import json, os, sqlite3, sys
+args = sys.argv[1:]
+assert args[:3] == ["-m", "artemis", "run"] and "--locked-app" in args and args[args.index("--profile") + 1] == "pro"
+traces = args[args.index("--traces-path") + 1]
+assert os.environ["ARTEMIS_TRACES_DIR"] == traces and os.environ["ADB_DEVICE_SERIAL"] == "emu-1"
+conn = sqlite3.connect(os.path.join(traces, "data_engine.db"))
+conn.executescript({ARTEMIS_SCHEMA!r})
+sid = os.environ["ARTEMIS_SESSION_ID"]
+conn.execute("INSERT INTO sessions (session_id, status) VALUES (?, 'completed')", (sid,))
+conn.execute("INSERT INTO steps (step_id, session_id, step_number, action_taken) VALUES ('a', ?, 1, ?)",
+             (sid, json.dumps({json.dumps(MILK[0])})))
+conn.commit()
+""")
+    fake.chmod(0o755)
+    artemis = Artemis(home=home, serial="emu-1", traces_dir=tmp_path / "traces", profile="pro")
+    run = artemis.run("add milk", PKG)
+    assert run.status == "completed" and [s.rid for s in run.actions] == ["add"]
+    assert "no vision model" in artemis.unavailable()              # nothing listens on the default port
+    assert "no Artemis venv" in Artemis(home=tmp_path / "missing").unavailable()
+
+
+class FakeArtemis:
+    def __init__(self, actions, status="completed", error=""):
+        self.result = ArtemisRun("s", status, "done", [s for s in map(to_step, actions) if s], error)
+        self.goals = []
+
+    def run(self, goal, package, profile=None):
+        self.goals.append(goal)
+        return self.result
+
+
+def artemis_feature(actions, bugs=(), expect=("Milk",), status="completed", error=""):
+    runner, _, _ = make(bugs)
+    runner.artemis = FakeArtemis(actions, status, error)
+    c = ch.Charter(key="feature|Home|add milk", technique="feature", title="Add an item called Milk",
+                   screen="S_home", path=[], goal="Add an item called Milk", expect="Milk is in the list",
+                   params={"expect_visible": list(expect)})
+    return runner, runner.run(c)
+
+
+def test_artemis_feature_session_is_replayed_without_the_model():
+    runner, r = artemis_feature(MILK)
+    assert r.status == "pass", r.notes
+    assert "Start from the current screen" in runner.artemis.goals[0] and runner.s.resets == 2   # Artemis, then us
+    title, steps, expected, tags = runner.case(r)
+    assert tags == ["tester", "feature"] and "device.tap(id='add', fallback=(100, 1040))" in steps and "device.type_text('Milk')" in steps
+    assert steps[-1] == "device.wait_for(text='Milk', contains=True, timeout=10)"
+    # The app does not save: the expectation fails on our own re-run. A model's expectation: suspect.
+    _, r = artemis_feature(MILK, bugs=["no_feedback"])
+    assert r.status == "suspect" and r.outcome.rule == "expectation_not_met"
+    # Artemis says it failed although the steps run: a person should look.
+    _, r = artemis_feature(MILK, status="failed")
+    assert r.status == "suspect" and "Artemis reported a failure" in r.notes
+
+
+def test_artemis_feature_crash_is_confirmed_by_replay():
+    crashy = [dict(MILK[1], args={"text": "<b>x</b>"}) if a["action"] == "input_text" else a for a in MILK]
+    runner, r = artemis_feature(crashy, bugs=["crash_special"])
+    assert r.status == "fail" and r.outcome.rule == "crash"
+    runner.confirm(r)
+    assert r.confirmed and r.finding.rule == "tester:crash" and runner.case(r)[3] == ["bug", "feature"]
+
+
+def test_artemis_feature_blocked_cases():
+    _, r = artemis_feature(MILK, status="error", error="no vision model")
+    assert r.status == "blocked" and "no vision model" in r.notes
+    _, r = artemis_feature([MILK[-1]])                               # reported done, did nothing
+    assert r.status == "blocked"
+    _, r = artemis_feature([], status="failed")
+    assert r.status == "suspect"
+    gone = [dict(MILK[0], target_resource_id=f"{PKG}:id/nope", target_text="Nope")]
+    _, r = artemis_feature(gone)
+    assert r.status == "blocked" and "not on screen" in r.notes
+    _, r = artemis_feature([{"action": "long_press", "args": {}, "normalized_coordinates": [92, 433]}])
+    assert r.status == "blocked" and "cannot be repeated" in r.notes
+
+
+def test_locate_prefers_id_then_text_then_position():
+    from testharness.tester.session import locate
+    app = FakeApp()
+    screen = app.screen()
+    by_id = ArtemisStep("click", text="Something else", rid="settings", point=(92, 433))
+    by_text = ArtemisStep("click", text="settings", point=(92, 433))
+    by_point = ArtemisStep("click", point=(185, 433))                # 200 px / 1080 = 185
+    assert locate(screen, by_id).key == SETTINGS.key and locate(screen, by_text).key == SETTINGS.key
+    assert locate(screen, by_point).key == SETTINGS.key
+    assert locate(screen, ArtemisStep("click", text="Nope", point=(92, 433))) is None   # a named target, not here
+
+
+def test_feature_charters_carry_exact_expected_texts():
+    _, graph, _ = make()
+    llm = ScriptedLLM([{"charters": [{"screen": 1, "goal": "Add Milk", "expect": 'An item "Milk" is listed',
+                                      "expect_visible": ["Milk", "1 item"]}]}])
+    assert ch.from_model(graph, llm)[0].params["expect_visible"] == ["Milk", "1 item"]
+
+
+def test_artemis_is_used_only_when_it_can_run(tmp_path):
+    said = []
+    opts = loop.TesterOptions(package=PKG, out_dir=tmp_path, artemis=True)
+    assert loop.artemis_for(opts, said.append) is None and "without Artemis" in said[0]
+    assert loop.artemis_for(loop.TesterOptions(package=PKG, out_dir=tmp_path, artemis=False)) is None

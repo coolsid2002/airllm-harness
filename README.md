@@ -73,6 +73,16 @@ To test a whole app like a manual tester would, ask for *"a manual test of com.e
 bridge's `android_manual_test` runs `testharness test-app` (map the app, test sessions, replay of
 every failure, environment and performance passes) and returns only a short summary.
 
+**How the manual tester uses Artemis.** The local coder model proposes feature tests ("add an item
+called Milk; it shows in the list", with the exact texts to expect). For each one the tester walks to
+the screen, hands the goal to Artemis Flash (`--artemis-profile pro` for plans and verified
+checkpoints), then re-runs what Artemis did *without any model*: each recorded tap or text entry is
+found again by resource id, then text, then Artemis' coordinates, and the expected texts are checked
+by code. A pass becomes a model-free regression case; a crash or new screen problem is confirmed by
+a second replay; anything only a model said (Artemis' own verdict, an expected text missing) is
+"suspect". Without Artemis (`--no-artemis`, no venv, or no vision server on port 8090) the local
+model drives feature tests step by step instead. Everything else in a manual test is deterministic.
+
 **Keeping Claude's tokens low.** Claude pays for every tool result it reads, and for every result
 still in its context on later turns. The bridge therefore:
 

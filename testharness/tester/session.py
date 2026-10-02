@@ -21,6 +21,7 @@ from dataclasses import dataclass, field, replace
 
 from bugscout.actions import Action, candidate_actions, classify
 from bugscout.explorer import Finding
+from bugscout.ui import short_id
 
 from ..explore.plan_export import _stable, action_steps, fresh_start
 from ..explore.scenarios import SCREEN_RULES, same_screen
@@ -92,8 +93,13 @@ def op_steps(op: Op, package: str) -> list[str]:
     """The droid calls that do the same as `op` in an exported test. Checks on dynamic text
     (digits) have no step: they would fail on the next run for the wrong reason."""
     a = op.arg
-    if op.kind == "act":
+    if op.kind in ("act", "artemis") and op.action is not None:
         return action_steps(op.action)
+    if op.kind == "artemis":                           # a key press or app launch Artemis made
+        step = a["step"]
+        if step.action == "press_key":
+            return [f"device.press({step.text!r})"]
+        return [f"device.launch(package={package!r})"] if step.action == "manage_app" else []
     if op.kind == "double":
         return action_steps(op.action) * 2
     if op.kind == "key":
@@ -198,6 +204,38 @@ def compact_screen(screen, actions: list[Action], max_texts: int = 20) -> str:
     return "\n".join(lines)
 
 
+def _nearest(elements, point, screen):
+    """The element closest to an Artemis point (0-1000 normalized), preferring ones that contain it."""
+    if not point or not elements:
+        return None
+    x, y = point[0] * screen.width / 1000, point[1] * screen.height / 1000
+    inside = [e for e in elements if e.bounds.contains(int(x), int(y))]
+    if inside:
+        return min(inside, key=lambda e: e.bounds.area)
+    return min(elements, key=lambda e: (e.bounds.center[0] - x) ** 2 + (e.bounds.center[1] - y) ** 2)
+
+
+def locate(screen, step):
+    """Artemis' target on this screen: resource id, then text, then position (Artemis' own
+    "dynamic-first, coordinate-fallback" rule). None if nothing plausible is there."""
+    els = screen.actionable
+    if step.action == "input_text":
+        els = [e for e in els if e.editable] or els
+    if step.rid:
+        same = [e for e in els if short_id(e.res_id) == step.rid]
+        if same:
+            return _nearest(same, step.point, screen) or same[0]
+    name = (step.label if step.action == "input_text" else step.text).strip().casefold()
+    if name:
+        same = [e for e in els if name in ((e.text or "").strip().casefold(), (e.label or "").strip().casefold(),
+                                           (e.desc or "").strip().casefold())]
+        if same:
+            return _nearest(same, step.point, screen) or same[0]
+    if step.point and not step.rid and not name:      # only a position: no locator to disagree with it
+        return _nearest(els, step.point, screen)
+    return None
+
+
 # ── the runner ──────────────────────────────────────────────────────────────────────────
 class SessionRunner:
     def __init__(self, ctx, known_signatures: set[str] | None = None):
@@ -209,6 +247,7 @@ class SessionRunner:
         self.log: list[str] = []
         self.ops: list[Op] = []
         self._snaps: dict = {}
+        self.artemis = getattr(ctx, "artemis", None)   # tester/artemis.py: drives feature sessions when set
 
     # -- executing ops (live and on replay) -------------------------------------------------
     def _do(self, op: Op):
@@ -235,6 +274,9 @@ class SessionRunner:
             if not self.s.perform(op.action, self._screen()):
                 raise _Blocked(f"could not {op.action.describe()}")
             self._events(a.get("path", False))
+        elif op.kind == "artemis":
+            self._artemis_step(op)
+            self._events(False)
         elif op.kind == "double":                       # two taps with no settle time between
             screen = self._screen()
             el = screen.find(op.action.key, op.action.ordinal, op.action.group, op.action.row)
@@ -438,6 +480,8 @@ class SessionRunner:
                        screen_activity=getattr(prev, "activity", ""))
 
     def _feature(self, c: Charter) -> None:
+        if self.artemis is not None:
+            return self._feature_artemis(c)
         llm = self.ctx.llm
         if llm is None:
             raise _Blocked("no local model")
@@ -475,6 +519,73 @@ class SessionRunner:
                                text=t, contains=True, suspect=True, detail=f"after: {action.describe()}")
             history.append(action.describe())
         raise _Blocked(f"goal not reached in {MAX_FEATURE_STEPS} steps")
+
+    # -- feature sessions driven by Artemis --------------------------------------------------
+    def _artemis_step(self, op: Op) -> None:
+        """Do what Artemis did, without Artemis: find its target again on the current screen
+        (resource id, then text, then its position) and act on it like any other control."""
+        step = op.arg["step"]
+        if step.action == "press_key":
+            self.s.device.press(step.text if step.text in ("back", "enter", "home") else "back")
+            self.s.sleep(self.cfg.settle_s)
+            return
+        if step.action == "manage_app":
+            self.s.device.launch(self.pkg)
+            self.s.sleep(self.cfg.settle_s * 2.5)
+            return
+        screen = self._screen()
+        if step.action == "swipe":
+            lists = [e for e in screen.actionable if e.scrollable]
+            if not lists:
+                raise _Blocked("Artemis scrolled, but nothing scrolls here")
+            el, kind, extra = _nearest(lists, step.point, screen) or lists[0], "scroll", \
+                {"direction": "up" if step.direction == "down" else "down"}   # finger down = content up
+        elif step.action in ("click", "input_text"):
+            el = locate(screen, step)
+            if el is None:
+                raise _Blocked(f"Artemis' target {step.label or step.text or step.rid or step.describe!r} "
+                               "is not on screen any more")
+            kind = "type" if step.action == "input_text" else "tap"
+            extra = {"text": step.text} if kind == "type" else {}
+        else:
+            raise _Blocked(f"Artemis' {step.action} cannot be repeated without the model yet")
+        cx, cy = el.bounds.center
+        op.action = Action(kind=kind, key=el.key, ordinal=el.ordinal, label=(el.label or el.desc or
+                           short_id(el.res_id))[:60], in_list=el.in_list, group=el.group, row=el.row,
+                           secret=el.password, x=cx, y=cy, **extra)
+        if not self.s.perform(op.action, screen):
+            raise _Blocked(f"could not {op.action.describe()}")
+
+    def _feature_artemis(self, c: Charter) -> None:
+        """Artemis does the feature once with its model; the session is the deterministic re-run of
+        what it did, so the result is checked by code and becomes a model-free regression case."""
+        self._walk(c)
+        run = self.artemis.run(f"{c.goal}. Start from the current screen and stay in this app."
+                               + (f" Expected result: {c.expect}" if c.expect else ""), self.pkg)
+        if run.status == "error":
+            raise _Blocked(f"Artemis: {run.error}")
+        if not run.actions:
+            if run.status == "failed":
+                raise _Failed(Outcome("feature_failed", "medium", f"Artemis could not do it: {c.title}",
+                                      run.explanation, suspect=True))
+            raise _Blocked("Artemis took no action")
+        self.ops, self._snaps = [], {}
+        self._walk(c)                                   # from a clean reset again, now without a model
+        for step in run.actions:
+            if step.action == "wait_for_text":          # Artemis' own check: keep it, as a suspect one
+                check = "gone" if step.direction == "disappear" else "visible"
+                self._check_op(check, "expectation_not_met", "medium", f'Artemis expected "{step.text}"',
+                               text=step.text, contains=True, editable=False, suspect=True)
+                continue
+            self._do(Op("artemis", arg={"step": step}))
+            self._in_app()
+            self._screen_ok()
+        for t in c.params.get("expect_visible", []):
+            self._check_op("visible", "expectation_not_met", "medium", f'Expected "{t}" on screen', text=t,
+                           contains=True, editable=False, suspect=True, detail=c.expect)
+        if run.status != "completed":                   # Artemis says the app did not do it: a person looks
+            raise _Failed(Outcome("feature_failed", "medium", f"Artemis reported a failure: {c.title}",
+                                  run.explanation, suspect=True))
 
     # -- driver ----------------------------------------------------------------------------
     def run(self, charter: Charter) -> SessionResult:

@@ -167,7 +167,8 @@ def _test_app(args) -> int:
         plan=args.plan, workspace=workspace, apk=args.apk, serial=args.serial, sandbox=args.sandbox,
         credentials=json.loads(Path(args.creds).read_text()) if args.creds else None,
         spec=load_spec(args.spec), performance=not args.no_perf, minutes=args.minutes,
-        max_charters=args.max_charters, feature_charters=not args.no_feature_charters)
+        max_charters=args.max_charters, feature_charters=not args.no_feature_charters,
+        artemis=not args.no_artemis, artemis_profile=args.artemis_profile)
     out.mkdir(parents=True, exist_ok=True)
     try:
         with Recorder(out / "usage.jsonl"):
@@ -246,6 +247,10 @@ def main(argv: list[str] | None = None) -> int:
     p_test.add_argument("--max-charters", type=int, default=40, help="most test sessions to run")
     p_test.add_argument("--no-feature-charters", action="store_true",
                         help="only the deterministic techniques: no local model needed")
+    p_test.add_argument("--no-artemis", action="store_true",
+                        help="feature tests driven by the local model step by step instead of Artemis")
+    p_test.add_argument("--artemis-profile", choices=["flash", "pro"], default="flash",
+                        help="Artemis Flash (fast) or Pro (plans and verifies; slower) for feature tests")
     p_test.add_argument("--steps", type=int, default=150, help="actions to spend learning the app")
     p_test.add_argument("--policy", choices=["heuristic", "local", "hybrid"], default="heuristic",
                         help="who picks the next untried action while learning")

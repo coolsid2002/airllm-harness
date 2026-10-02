@@ -37,8 +37,9 @@ Everything must keep working with no model: model-driven parts fall back to dete
   `plan_export.py` (map/bugs -> proposed cases), `policy.py` (hybrid action picker), `llm.py`.
 - `testharness/tester/`: the virtual manual tester. `charters.py` (what to test, from the map and the
   model), `session.py` (runs a charter as recorded ops, checks results by code, replays failures to
-  confirm them, turns sessions into regression/repro cases), `loop.py` (`test_app`: the whole run and
-  tester_report.md), `notebook.py` (memory across runs).
+  confirm them, turns sessions into regression/repro cases), `artemis.py` (Artemis carries out feature
+  tests through its CLI; its recorded steps are replayed without a model), `loop.py` (`test_app`: the
+  whole run and tester_report.md), `notebook.py` (memory across runs).
 - `testharness/cli.py`: `testharness` command (run, plan, cases, approve, build, ci, explore, test-app, monitor, dashboard).
 - `android/`: config (`android.toml`), prompts, Artemis extensions, vision server, demo app
   (`demo_app/build.sh --install`, package `com.testharness.demo`).
