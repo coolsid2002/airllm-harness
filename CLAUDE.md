@@ -9,9 +9,15 @@ loop (screens, UI dumps, retries) costs no Claude tokens. See README.md for the 
 |---|---|---|
 | Python | `~/airllm/.venv` (one level above this repo) | `.venv` made by `bash cloud/bootstrap.sh` |
 | Local models | Qwen2.5-Coder-7B via mlx; Qwen3-VL vision server (`android/start_vlm.sh`) | none: mlx is macOS-only, so `llm` is None |
-| Artemis (vision agent, `~/artemis`) + its accessibility helper | yes | no: screen reads fall back to uiautomator |
+| Artemis (vision agent) | `~/artemis` (its own uv venv) | `vendor/artemis` via `bootstrap.sh --artemis` (symlinked to `~/artemis`); needs a vision endpoint in `ARTEMIS_VLM_URL` |
+| AirLLM | `~/airllm/air_llm` (editable) | `vendor/airllm` via `bootstrap.sh --airllm` (CPU torch: imports and tiny models only) |
 | Device | emulator-5554 or a phone (`android/session.sh start`) | emulator from `bash cloud/bootstrap.sh --device`; slow without /dev/kvm |
-| bugscout | editable install from `~/Downloads/bugscout` | `vendor/bugscout` (a copy; may lag behind the Mac's) |
+| bugscout | editable install from `~/Downloads/bugscout` | `vendor/bugscout` |
+
+`vendor/` holds copies of bugscout, Artemis (fork coolsid2002/artemis plus the harness's
+`extension_loader.py` and `adb.py` changes) and AirLLM (`air_llm` from coolsid2002/airllm), all
+Apache-2.0 or the user's own. On the Mac the originals are still what runs; fixes made here in
+`vendor/` must be copied back (say so in the PR).
 
 Everything must keep working with no model: model-driven parts fall back to deterministic ones.
 

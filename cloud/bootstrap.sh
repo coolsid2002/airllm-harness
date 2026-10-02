@@ -1,16 +1,47 @@
 #!/bin/bash
-# Run from the repo root at the start of a cloud session (after environment-setup.sh ran):
-#   bash cloud/bootstrap.sh            # venv + tests' deps only
-#   bash cloud/bootstrap.sh --device   # also download the system image, create the AVD, boot it
-# Prints the emulator serial when it is ready. Safe to run twice.
+# Run from the repo root at the start of a cloud session (after environment-setup.sh ran).
+#   bash cloud/bootstrap.sh              harness venv + test deps (vendor/bugscout)
+#   bash cloud/bootstrap.sh --artemis    + Artemis (vendor/artemis, own Python 3.12 venv via uv)
+#   bash cloud/bootstrap.sh --airllm     + AirLLM (vendor/airllm, CPU torch; large download)
+#   bash cloud/bootstrap.sh --device     + system image, AVD, headless emulator boot
+#   bash cloud/bootstrap.sh --all        everything
+# Safe to run twice.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 export ANDROID_HOME=${ANDROID_HOME:-/opt/android-sdk} ANDROID_SDK_ROOT=${ANDROID_HOME:-/opt/android-sdk}
+ARTEMIS=0 AIRLLM=0 DEVICE=0
+for a in "$@"; do
+  case "$a" in
+    --artemis) ARTEMIS=1 ;; --airllm) AIRLLM=1 ;; --device) DEVICE=1 ;;
+    --all) ARTEMIS=1 AIRLLM=1 DEVICE=1 ;;
+    *) echo "unknown option $a"; exit 1 ;;
+  esac
+done
 
 [ -d .venv ] || python3 -m venv .venv
 .venv/bin/pip install -q -e vendor/bugscout -e ".[dev]" psutil
-echo "python ready: $(.venv/bin/python --version)"
-[ "${1:-}" = "--device" ] || exit 0
+echo "harness ready: $(.venv/bin/python --version)"
+
+if [ $AIRLLM = 1 ]; then
+  .venv/bin/pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+  .venv/bin/pip install -q -e vendor/airllm
+  echo "airllm ready (CPU only: fine for imports and small models, far too slow for 70B)"
+fi
+
+if [ $ARTEMIS = 1 ]; then
+  command -v uv >/dev/null || python3 -m pip install -q --user uv || pip install -q uv
+  export PATH="$HOME/.local/bin:$PATH"
+  (cd vendor/artemis && uv sync -q --python 3.12)
+  # Harness configs and scripts look for Artemis at ~/artemis (the Mac layout).
+  [ -e "$HOME/artemis" ] || ln -s "$ROOT/vendor/artemis" "$HOME/artemis"
+  # Point every Artemis model at one OpenAI-compatible vision endpoint. On the Mac that is the
+  # local mlx-vlm server; in the cloud set ARTEMIS_VLM_URL / ARTEMIS_VLM_MODEL to a hosted one.
+  .venv/bin/python android/make_artemis_config.py --artemis "$ROOT/vendor/artemis" \
+    --model "${ARTEMIS_VLM_MODEL:-mlx-community/Qwen3-VL-8B-Instruct-4bit}" >/dev/null
+  echo "artemis ready: vendor/artemis/.venv; vision endpoint ${ARTEMIS_VLM_URL:-http://127.0.0.1:8090/v1 (not running in the cloud)}"
+fi
+
+[ $DEVICE = 1 ] || exit 0
 
 # ATD ("automated test device") images are made for headless CI: smaller and faster to boot.
 # API 30+ because the harness uses `cmd connectivity airplane-mode`.
@@ -36,4 +67,9 @@ for k in window_animation_scale transition_animation_scale animator_duration_sca
   adb -s emulator-5554 shell settings put global $k 0
 done
 adb -s emulator-5554 shell input keyevent 82 || true          # dismiss the lock screen
+if [ $ARTEMIS = 1 ] && [ -f vendor/artemis/packages/artemis-accessibility-helper/ArtemisAccessibilityHelper.apk ]; then
+  # Fast screen reads for droid.py; Artemis also installs it itself on first use.
+  adb -s emulator-5554 install -r -g vendor/artemis/packages/artemis-accessibility-helper/ArtemisAccessibilityHelper.apk >/dev/null \
+    && echo "artemis accessibility helper installed"
+fi
 echo "device ready: emulator-5554 ($(adb -s emulator-5554 shell getprop ro.build.version.release | tr -d '\r'))"
