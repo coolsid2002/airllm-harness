@@ -136,11 +136,13 @@ class Plan:
         return changed
 
     # ── output ────────────────────────────────────────────────────────────────────────
-    def render(self, with_steps: bool = True) -> str:
+    def render(self, with_steps: bool = True, ids: list[str] | None = None) -> str:
         lines = [f"Plan {self.name}" + (f"  ·  app {self.app}" if self.app else ""),
                  f"Goal: {self.goal}" if self.goal else "", f"File: {self.path}", ""]
         mark = {"proposed": "[ ]", "approved": "[x]", "rejected": "[-]"}
         for c in self.cases:
+            if ids is not None and c.id not in ids:
+                continue
             tags = f"  ({', '.join(c.tags)})" if c.tags else ""
             lines.append(f"{mark[c.status]} {c.id}  {c.title}{tags}   status: {c.status}")
             if c.expected:
@@ -148,10 +150,25 @@ class Plan:
             if with_steps:
                 lines += [f"      {i}. {s}" for i, s in enumerate(c.steps, 1)]
             lines.append("")
-        counts = {s: sum(c.status == s for c in self.cases) for s in STATUSES}
-        lines.append(f"{len(self.cases)} cases: {counts['approved']} approved, {counts['proposed']} awaiting review, "
-                     f"{counts['rejected']} rejected")
+        lines.append(self.counts_line())
         return "\n".join(line for line in lines if line is not None)
+
+    def counts_line(self) -> str:
+        counts = {s: sum(c.status == s for c in self.cases) for s in STATUSES}
+        return (f"{len(self.cases)} cases: {counts['approved']} approved, {counts['proposed']} awaiting review, "
+                f"{counts['rejected']} rejected")
+
+    def render_compact(self, title_chars: int = 60) -> str:
+        """One line per case, no steps: what Claude relays so the human can pick cases to approve.
+        A full render of a 36-case plan is ~24k characters; this is a tenth of that."""
+        tags: dict[str, int] = {}
+        for c in self.cases:
+            key = c.tags[0] if c.tags else "other"
+            tags[key] = tags.get(key, 0) + 1
+        lines = [f"Plan {self.name}" + (f" · app {self.app}" if self.app else "") + f" · {self.path}",
+                 self.counts_line() + " · by tag: " + ", ".join(f"{k} {n}" for k, n in tags.items())]
+        lines += [f"{c.id} | {c.status} | {c.title[:title_chars]} | {','.join(c.tags)}" for c in self.cases]
+        return "\n".join(lines)
 
     def compile(self) -> str:
         approved = [c for c in self.cases if c.status == "approved"]
@@ -191,7 +208,8 @@ def build(plan: Plan, workspace: Path, run: bool = True, python: str = sys.execu
     does not fail the build. `junit` writes a JUnit XML report of the first run for CI."""
     from .servers.android import install_test_support
     install_test_support(workspace)   # the generated steps need the current droid.py, not a stale copy
-    test_file = workspace / "tests" / f"test_{re.sub(r'\\W+', '_', plan.name)}.py"
+    stem = re.sub(r"\W+", "_", plan.name)            # outside the f-string: Python 3.11 has no backslashes there
+    test_file = workspace / "tests" / f"test_{stem}.py"
     test_file.parent.mkdir(parents=True, exist_ok=True)
     test_file.write_text(plan.compile())
     if not run:

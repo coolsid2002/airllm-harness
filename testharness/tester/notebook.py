@@ -58,6 +58,8 @@ class Notebook:
         seen, new_bugs, still_open = set(), [], []
         for b in bugs:                                  # (signature, title, severity, screen)
             sig, title, severity, screen = b
+            if sig in seen:                             # one bug found by several sessions counts once
+                continue
             seen.add(sig)
             if sig in self.bugs and self.bugs[sig]["status"] == "open":
                 still_open.append(title)

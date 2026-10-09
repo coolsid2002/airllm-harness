@@ -6,7 +6,11 @@
 # Strings may use ${VAR}, ${VAR:-default} and ${CONFIG_DIR} (this file's directory).
 
 [model]
+# backend = "claude" (or `--backend claude`, or TESTHARNESS_BACKEND=claude) runs the agent on the
+# Claude Code CLI instead of the local model: same servers and prompt, `claude_model` and a spend cap.
 backend = "mlx"
+claude_model = "sonnet"
+max_budget_usd = 2.0
 id = "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
 max_new_tokens = 3072
 temperature = 0.0
@@ -21,6 +25,7 @@ system_prompt_file = "android_tester.md"
 [[preflight]]
 url = "${ARTEMIS_VLM_URL:-http://127.0.0.1:8090/v1}/models"
 hint = "Start the local vision server: harness/android/start_vlm.sh --daemon"
+server = "artemis"   # only Artemis needs it: with --backend claude the run goes on without Artemis
 
 [servers.artemis]
 command = "${ARTEMIS_HOME:-~/artemis}/.venv/bin/python"

@@ -44,6 +44,8 @@ code and unit tests while the emulator boots, then run the device checks.
 - ATD system image (`aosp_atd`): headless CI image without Chrome, Clock or Play; test the demo app
   or an APK you install. Override with `IMAGE="system-images;android-34;google_apis;x86_64"`.
 - No GPU, so no local models: the coder model (mlx) and the vision server (mlx-vlm) are Mac-only.
+  Use Claude instead: `--backend claude` (run/plan) and `--llm claude` (explore/test-app), or set
+  `TESTHARNESS_BACKEND=claude` and `TESTHARNESS_LLM=claude` in the environment variables.
   Artemis installs and its MCP server starts, but its tasks need `ARTEMIS_VLM_URL` pointing at a
   hosted vision model. AirLLM installs on CPU torch, which is far too slow for real models.
   Everything deterministic works: droid.py tools, explore (heuristic), test-app, plans, build, ci.

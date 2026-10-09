@@ -12,6 +12,7 @@ android/models/
 .DS_Store
 __pycache__/
 .pytest_cache/
+.venv/
 vendor/*/.venv/
 vendor/artemis/traces/
 vendor/artemis/scratch/

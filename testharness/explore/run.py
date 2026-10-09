@@ -17,6 +17,7 @@ screen oracle is extended with layout checks and the app spec's forbidden text (
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,6 +59,7 @@ class ExploreOptions:
     spec: AppSpec | None = None
     performance: bool = True
     use_model: bool = False            # load the local model even if the action picker does not need it
+    llm: str = os.environ.get("TESTHARNESS_LLM", "local")   # "local" (mlx + vision server) or "claude" (the CLI)
 
 
 @dataclass
@@ -96,8 +98,12 @@ def prepare(opts: ExploreOptions, say=print) -> RunContext:
         device.install(opts.apk)
     llm = None
     if opts.policy in ("local", "hybrid") or opts.visual or opts.use_model:
-        from .llm import LocalLLM
-        llm = LocalLLM()
+        if opts.llm == "claude":
+            from ..backends.claude_cli import ClaudeLLM
+            llm = ClaudeLLM(os.environ.get("TESTHARNESS_CLAUDE_MODEL", "haiku"))
+        else:
+            from .llm import LocalLLM
+            llm = LocalLLM()
     if opts.policy == "local":
         policy = LLMPolicy(cfg, llm)
     elif opts.policy == "hybrid":
@@ -192,6 +198,7 @@ def wrap_up(ctx: RunContext) -> dict:
         "report": str(report), "plan": str(plan_file) if plan_file else None, "proposed_cases": exported,
         "screen_reads": {"helper": ctx.device.helper_reads, "uiautomator": ctx.device.fallback_reads},
         "llm": vars(ctx.llm.usage) if ctx.llm else None, "choices": choices,
+        "llm_cost_usd": round(getattr(ctx.llm, "cost_usd", 0.0), 4) or None,   # Claude calls; local ones are free
         "coverage": {k: coverage[k] for k in ("declared_activities", "reached_activities", "activity_coverage_pct")},
         "manual_checklist": str(checklist), "performance": ctx.perf_metrics,
         "seconds": round(time.time() - ctx.started), **ctx.extra_summary,
