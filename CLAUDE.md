@@ -23,6 +23,8 @@ Everything must keep working with no model: model-driven parts fall back to dete
 
 ## Layout
 - `testharness/agent.py`, `mcp_hub.py`, `backends/`, `config.py`: the local agent loop, MCP client hub, model backends.
+  `backends/claude_cli.py` puts the Claude Code CLI in place of the local models (`--backend claude` for
+  run/plan, `--llm claude` for explore/test-app, or TESTHARNESS_BACKEND / TESTHARNESS_LLM).
 - `testharness/android/droid.py`: the ONE device library (locators by text/id/desc, network, lifecycle,
   services, Doze, dark mode, font scale, permissions, perf, layout checks). Generated tests,
   agent tools and Artemis extensions all use it. `android/conftest.py` gives tests a `device` fixture.

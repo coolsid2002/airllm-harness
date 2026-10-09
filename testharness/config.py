@@ -42,8 +42,10 @@ def expand_env(value: Any, where: str, extra: dict[str, str] | None = None) -> A
 
 @dataclass
 class ModelConfig:
-    backend: str = "mlx"  # "mlx" or "airllm"
+    backend: str = "mlx"  # "mlx", "airllm", or "claude" (the Claude Code CLI runs the agent loop)
     id: str = "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
+    claude_model: str = "sonnet"   # backend "claude": the model `claude --model` gets
+    max_budget_usd: float = 2.0    # backend "claude": spend cap per task (`claude --max-budget-usd`)
     max_new_tokens: int = 2048
     temperature: float = 0.0
     hf_token: str | None = None
@@ -86,6 +88,8 @@ class Preflight:
     """An HTTP endpoint that must answer before a run starts (e.g. a local model server)."""
     url: str
     hint: str = ""
+    # only this server needs it: with the Claude backend the run goes ahead without that server
+    server: str = ""
 
 
 @dataclass

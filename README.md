@@ -83,6 +83,29 @@ a second replay; anything only a model said (Artemis' own verdict, an expected t
 "suspect". Without Artemis (`--no-artemis`, no venv, or no vision server on port 8090) the local
 model drives feature tests step by step instead. Everything else in a manual test is deterministic.
 
+**Claude instead of the local models.** Everything that uses a model can run on the Claude Code
+CLI (`claude`, logged in with your subscription or API key) instead:
+
+```bash
+testharness -c android/android.toml run "Test login on com.example.app" --backend claude [--model haiku]
+testharness -c android/android.toml plan demo "process death, offline" --app com.example.app --backend claude
+testharness -c android/android.toml test-app com.example.app --llm claude      # tester's model calls
+export TESTHARNESS_BACKEND=claude TESTHARNESS_LLM=claude                       # default for everything,
+                                                                               # incl. the bridge's jobs
+```
+
+- `run` / `plan` hand the whole task to `claude -p`, connected to the same MCP servers (android,
+  workspace, artemis) and nothing else: no built-in tools, only those servers' tools, the same system
+  prompt, a spend cap (`[model] claude_model`, `max_budget_usd` in the `.toml`). The rules the
+  harness enforces for the small model (Artemis' tap rules, call limits) go into Claude's prompt.
+  The run stops as BLOCKED if a server does not connect, rather than letting Claude pretend.
+- `--llm claude` answers the tester's and explorer's small calls (feature ideas, next action, the
+  visual oracle with screenshots) with `claude -p --json-schema` on Haiku (`TESTHARNESS_CLAUDE_MODEL`).
+- No local model is needed: the vision-server preflight only drops Artemis, and Claude drives the
+  device with the direct tools. Artemis itself still needs a vision endpoint (`ARTEMIS_VLM_URL`).
+- Cost lands in `result.json` (`cost_usd`) and `summary.json` (`llm_cost_usd`); the cost dashboard
+  still only charts local-model runs.
+
 **Keeping Claude's tokens low.** Claude pays for every tool result it reads, and for every result
 still in its context on later turns. The bridge therefore:
 

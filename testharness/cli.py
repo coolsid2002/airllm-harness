@@ -86,21 +86,50 @@ async def cmd_call(cfg, errlog, name: str, arguments: str) -> int:
 
 
 def check_preflight(cfg) -> list[str]:
-    """Problems with required endpoints, so a run fails in a second instead of mid-task."""
+    """Problems with required endpoints, so a run fails in a second instead of mid-task. With the
+    Claude backend, an endpoint only one server needs (Artemis' vision model) drops that server
+    instead: Claude drives the device with the direct tools and needs no local model."""
     import urllib.request
     problems = []
     for p in cfg.preflight:
         try:
             urllib.request.urlopen(p.url, timeout=5).close()
         except Exception as e:  # noqa: BLE001 - any failure means "not ready"
-            problems.append(f"{p.url} is not reachable ({e.__class__.__name__}). {p.hint}".strip())
+            message = f"{p.url} is not reachable ({e.__class__.__name__}). {p.hint}".strip()
+            if cfg.model.backend == "claude" and p.server:
+                cfg.servers = [s for s in cfg.servers if s.name != p.server]
+                print(_c("2", f"without {p.server}: {message}"), file=sys.stderr)
+            else:
+                problems.append(message)
     return problems
+
+
+async def _cmd_run_claude(cfg, task: str, run_dir: Path) -> int:
+    """The agent loop on the Claude Code CLI: same servers, prompt and result.json as the local model."""
+    from .agent import Transcript
+    from .backends.claude_cli import run_task
+    transcript = Transcript(run_dir / "transcript.jsonl")
+    try:
+        result = await run_task(cfg, task, run_dir, transcript)
+    finally:
+        transcript.close()
+    (run_dir / "result.json").write_text(json.dumps({
+        "finished": result.finished, "steps": result.steps, "final_text": result.final_text,
+        "transcript": str(run_dir / "transcript.jsonl"), "backend": "claude",
+        "claude_model": cfg.model.claude_model, "cost_usd": round(result.cost_usd, 4), "usage": vars(result.usage),
+    }, indent=1))
+    print(_c("1", "\n══ result ══"))
+    print(result.final_text)
+    print(_c("2", f"\n{result.steps} tool calls · ${result.cost_usd:.3f} · transcript: {run_dir / 'transcript.jsonl'}"))
+    return 0 if result.finished else 1
 
 
 async def cmd_run(cfg, errlog, task: str, run_dir: Path) -> int:
     from .agent import Agent, Transcript
     from .backends import load_backend
 
+    if cfg.model.backend == "claude":
+        return await _cmd_run_claude(cfg, task, run_dir)
     async with McpHub(cfg.servers, errlog) as hub:
         print(_c("2", f"connected: {', '.join(s.name for s in cfg.servers)} ({len(hub.tools)} tools)"))
         print(_c("2", f"loading model {cfg.model.id} ({cfg.model.backend}) …"), flush=True)
@@ -168,7 +197,7 @@ def _test_app(args) -> int:
         credentials=json.loads(Path(args.creds).read_text()) if args.creds else None,
         spec=load_spec(args.spec), performance=not args.no_perf, minutes=args.minutes,
         max_charters=args.max_charters, feature_charters=not args.no_feature_charters,
-        artemis=not args.no_artemis, artemis_profile=args.artemis_profile)
+        artemis=not args.no_artemis, artemis_profile=args.artemis_profile, llm=args.llm)
     out.mkdir(parents=True, exist_ok=True)
     try:
         with Recorder(out / "usage.jsonl"):
@@ -205,13 +234,17 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("task", nargs="?", help="what to test (or use --task-file)")
     p_run.add_argument("--task-file", help="read the task from a file")
     p_run.add_argument("--max-steps", type=int, help="override [agent].max_steps")
-    p_run.add_argument("--model", help="override [model].id")
-    p_run.add_argument("--backend", choices=["mlx", "airllm"], help="override [model].backend")
+    p_run.add_argument("--model", help="override [model].id (with --backend claude: the Claude model, e.g. haiku)")
+    p_run.add_argument("--backend", choices=["mlx", "airllm", "claude"], default=os.environ.get("TESTHARNESS_BACKEND"),
+                       help="override [model].backend; claude = the Claude Code CLI runs the agent "
+                            "(default: $TESTHARNESS_BACKEND)")
     p_plan = sub.add_parser("plan", help="agent explores the app and proposes test cases for approval")
     p_plan.add_argument("name", help="plan name (saved as <workspace>/plans/<name>.yaml)")
     p_plan.add_argument("goal", help="what to cover, e.g. 'network loss, process death and services'")
     p_plan.add_argument("--app", default="", help="package under test")
     p_plan.add_argument("--max-steps", type=int, help="override [agent].max_steps")
+    p_plan.add_argument("--backend", choices=["mlx", "airllm", "claude"], default=os.environ.get("TESTHARNESS_BACKEND"),
+                        help="override [model].backend (default: $TESTHARNESS_BACKEND)")
     p_cases = sub.add_parser("cases", help="show a plan's test cases for review")
     p_cases.add_argument("plan")
     p_cases.add_argument("--brief", action="store_true", help="hide the steps")
@@ -237,6 +270,8 @@ def main(argv: list[str] | None = None) -> int:
     p_exp.add_argument("--sandbox", action="store_true", help="disposable account: allow buy/delete/send taps")
     p_exp.add_argument("--creds", help="JSON file with a test account (email, username, password ...)")
     p_exp.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL"))
+    p_exp.add_argument("--llm", choices=["local", "claude"], default=os.environ.get("TESTHARNESS_LLM", "local"),
+                        help="who answers the model calls: the local models, or Claude through the claude CLI")
     p_exp.add_argument("--spec", help="app spec YAML: forbidden text, must-reach screens, credentials, flows")
     p_exp.add_argument("--no-perf", action="store_true", help="skip the cold-start / jank / memory pass")
     p_exp.add_argument("--scenario-screens", type=int, default=8, help="screens the scenario passes cover")
@@ -260,6 +295,8 @@ def main(argv: list[str] | None = None) -> int:
     p_test.add_argument("--sandbox", action="store_true", help="disposable account: allow buy/delete/send taps")
     p_test.add_argument("--creds", help="JSON file with a test account (email, username, password ...)")
     p_test.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL"))
+    p_test.add_argument("--llm", choices=["local", "claude"], default=os.environ.get("TESTHARNESS_LLM", "local"),
+                        help="who answers the model calls: the local models, or Claude through the claude CLI")
     p_test.add_argument("--spec", help="app spec YAML: forbidden text, must-reach screens, credentials, flows")
     p_test.add_argument("--no-perf", action="store_true", help="skip the cold-start / jank / memory pass")
     p_ci = sub.add_parser("ci", help="install a build and run a plan's approved tests (JUnit report, flaky re-runs)")
@@ -290,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
                               scenarios=scenarios, plan=args.plan, workspace=workspace, apk=args.apk,
                               serial=args.serial, sandbox=args.sandbox, credentials=creds, visual=args.visual,
                               spec=load_spec(args.spec), performance=not args.no_perf,
-                              max_scenario_screens=args.scenario_screens)
+                              max_scenario_screens=args.scenario_screens, llm=args.llm)
         out.mkdir(parents=True, exist_ok=True)
         with Recorder(out / "usage.jsonl"):
             summary = explore(opts)
@@ -371,6 +408,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"config error: {e}", file=sys.stderr)
         return 2
 
+    if getattr(args, "backend", None):
+        cfg.model.backend = args.backend
     if args.run_dir:
         run_dir = Path(args.run_dir).resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -401,10 +440,10 @@ def main(argv: list[str] | None = None) -> int:
                 ap.error("run needs a TASK argument or --task-file")
             if args.max_steps:
                 cfg.agent.max_steps = args.max_steps
-            if args.model:
+            if args.model and cfg.model.backend == "claude":
+                cfg.model.claude_model = args.model
+            elif args.model:
                 cfg.model.id = args.model
-            if args.backend:
-                cfg.model.backend = args.backend
             problems = check_preflight(cfg)
             if problems:
                 print("not ready:\n  " + "\n  ".join(problems), file=sys.stderr)
